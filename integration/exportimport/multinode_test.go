@@ -42,6 +42,8 @@ func (s *ExportImportSuite) TestImportToSecondaryFails() {
 	s.Require().NoError(err, "can read the export file")
 	s.Require().NotEmpty(contents, "the export from the primary is not empty")
 
+	s.Require().NoError(coll.Drop(s.Context()), "can drop the collection before importing it")
+
 	args := append(s.DirectToolArgs(s.SecondaryHost()),
 		"--db", dbName,
 		"--collection", collName,
@@ -61,6 +63,10 @@ func (s *ExportImportSuite) TestImportToSecondaryFails() {
 		err.Error(),
 		"mongoimport fails because the secondary will not take the writes",
 	)
+
+	count, err := coll.CountDocuments(s.Context(), bson.D{})
+	s.Require().NoError(err, "can count the documents in the collection")
+	s.Assert().Zero(count, "the rejected import leaves the collection empty")
 }
 
 func (s *ExportImportSuite) exportWithArgs(
@@ -83,4 +89,25 @@ func (s *ExportImportSuite) exportWithArgs(
 	_, err = me.Export(out)
 	s.Require().NoError(err, "mongoexport succeeds")
 	s.Require().NoError(out.Close(), "can close the export file")
+}
+
+func (s *ExportImportSuite) importWithArgs(
+	hostArgs []string,
+	path, dbName, collName string,
+) {
+	args := append(append([]string{}, hostArgs...),
+		"--db", dbName,
+		"--collection", collName,
+		"--file", path,
+	)
+	opts, err := mongoimport.ParseOptions(args, "", "")
+	s.Require().NoError(err, "can parse the mongoimport options")
+
+	mi, err := mongoimport.New(opts)
+	s.Require().NoError(err, "mongoimport can connect")
+	defer mi.Close()
+
+	_, failed, err := mi.ImportDocuments()
+	s.Require().NoError(err, "mongoimport succeeds")
+	s.Require().Zero(failed, "no document is rejected")
 }
