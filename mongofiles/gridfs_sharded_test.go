@@ -30,31 +30,7 @@ func TestShardedGridFS(t *testing.T) {
 
 	localFile := writeLargeLocalFile(t)
 
-	cases := []struct {
-		name        string
-		dbName      string
-		shardDB     bool
-		shardKey    bson.D
-		uniqueChunk bool
-	}{
-		{name: "unsharded", dbName: "gridfs_unsharded"},
-		{name: "sharded db with unsharded collection", dbName: "gridfs_sharded_db", shardDB: true},
-		{
-			name:     "fs.chunks sharded on files_id",
-			dbName:   "gridfs_sharded_files_id",
-			shardDB:  true,
-			shardKey: bson.D{{"files_id", 1}},
-		},
-		{
-			name:        "fs.chunks sharded on files_id and n",
-			dbName:      "gridfs_sharded_files_id_n",
-			shardDB:     true,
-			shardKey:    bson.D{{"files_id", 1}, {"n", 1}},
-			uniqueChunk: true,
-		},
-	}
-
-	for _, c := range cases {
+	for _, c := range gridFSLayouts() {
 		t.Run(c.name, func(t *testing.T) {
 			database := client.Database(c.dbName)
 			require.NoError(t, database.Drop(context.Background()), "can drop the test database")
@@ -100,6 +76,120 @@ func TestShardedGridFS(t *testing.T) {
 				"the downloaded file has the same contents as the original",
 			)
 		})
+	}
+}
+
+// TestShardedGridFSDeleteEveryVersion deletes a filename that has been put
+// several times, so a single delete has to remove every version of it and every
+// chunk they wrote, for each of the ways fs.chunks can be laid out on a sharded
+// cluster. A delete removes the chunks per file, and chunk distribution is
+// exactly what sharding changes, so this is the half of the delete coverage the
+// unsharded test cannot provide.
+func TestShardedGridFSDeleteEveryVersion(t *testing.T) {
+	sessionProvider, err := db.NewSessionProvider(*toolOptions)
+	require.NoError(t, err, "can build a session provider for the cluster")
+	defer sessionProvider.Close()
+
+	client, err := sessionProvider.GetSession()
+	require.NoError(t, err, "can connect to the cluster")
+
+	localFile := writeLargeLocalFile(t)
+
+	for _, c := range gridFSLayouts() {
+		t.Run(c.name, func(t *testing.T) {
+			database := client.Database(c.dbName)
+			require.NoError(t, database.Drop(context.Background()), "can drop the test database")
+			t.Cleanup(func() {
+				_ = database.Drop(context.Background())
+			})
+
+			if c.shardDB {
+				enableSharding(t, client, c.dbName)
+			}
+			if c.shardKey != nil {
+				shardCollection(t, client, c.dbName+".fs.chunks", c.shardKey, c.uniqueChunk)
+			}
+
+			filesColl := database.Collection("fs.files")
+			chunksColl := database.Collection("fs.chunks")
+
+			for range deleteVersions {
+				runShardedMongofiles(t, c.dbName, "put", func(mf *MongoFiles) {
+					mf.StorageOptions.LocalFileName = localFile
+				})
+			}
+
+			assert.EqualValues(
+				t,
+				deleteVersions,
+				countIn(t, filesColl),
+				"each put stores another GridFS file under the same name",
+			)
+			assert.Greater(
+				t,
+				countIn(t, chunksColl),
+				int64(deleteVersions),
+				"the versions together span more chunks than there are versions",
+			)
+
+			runShardedMongofiles(t, c.dbName, "delete", nil)
+
+			assert.EqualValues(
+				t,
+				0,
+				countIn(t, filesColl),
+				"a single delete removes every version of the name from fs.files",
+			)
+			assert.EqualValues(
+				t,
+				0,
+				countIn(t, chunksColl),
+				"and every chunk they wrote from fs.chunks",
+			)
+		})
+	}
+}
+
+// deleteVersions is how many times the sharded delete test puts the same name
+// before deleting it once. Three is enough to show that the delete removes every
+// version; the unsharded delete test uses ten, so the two do not need to match.
+const deleteVersions = 3
+
+// gridFSLayout is one way fs.chunks can be laid out on a sharded cluster.
+type gridFSLayout struct {
+	name        string
+	dbName      string
+	shardDB     bool
+	shardKey    bson.D
+	uniqueChunk bool
+}
+
+// gridFSLayouts is every way fs.chunks can be laid out on a sharded cluster,
+// from not sharded at all to sharded on both of its keys.
+func gridFSLayouts() []gridFSLayout {
+	return []gridFSLayout{
+		{
+			name:   "unsharded",
+			dbName: "gridfs_unsharded",
+		},
+		{
+			name:    "sharded db with unsharded collection",
+			dbName:  "gridfs_sharded_db",
+			shardDB: true,
+		},
+		{
+			name:     "fs.chunks sharded on files_id",
+			dbName:   "gridfs_sharded_files_id",
+			shardDB:  true,
+			shardKey: bson.D{{"files_id", 1}},
+		},
+		{
+			name:        "fs.chunks sharded on files_id and n",
+			dbName:      "gridfs_sharded_files_id_n",
+			shardDB:     true,
+			shardKey:    bson.D{{"files_id", 1}, {"n", 1}},
+			uniqueChunk: true,
+		},
 	}
 }
 
