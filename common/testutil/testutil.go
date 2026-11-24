@@ -100,7 +100,11 @@ const oplogReplayRoleName = "oplogReplayAll"
 // because the runner cannot create a second user itself, so the first test that needs this user
 // creates it here.
 func EnsureBackupUser(t *testing.T) {
-	ensureUser(t, testopts.BackupUsername, func(session *mongo.Client) error {
+	ensureBackupUser(t, os.Getenv(testopts.URIEnvVar))
+}
+
+func ensureBackupUser(t *testing.T, uri string) {
+	ensureUser(t, uri, testopts.BackupUsername, func(session *mongo.Client) error {
 		return createUser(session, testopts.BackupUsername, testopts.BackupPassword, "backup")
 	})
 }
@@ -110,7 +114,11 @@ func EnsureBackupUser(t *testing.T) {
 // the documentation prescribes for mongorestore. Like EnsureBackupUser, it is a no-op without
 // the auth test type.
 func EnsureRestoreUser(t *testing.T) {
-	ensureUser(t, testopts.RestoreUsername, func(session *mongo.Client) error {
+	ensureRestoreUser(t, os.Getenv(testopts.URIEnvVar))
+}
+
+func ensureRestoreUser(t *testing.T, uri string) {
+	ensureUser(t, uri, testopts.RestoreUsername, func(session *mongo.Client) error {
 		return createUser(session, testopts.RestoreUsername, testopts.RestorePassword, "restore")
 	})
 }
@@ -120,23 +128,87 @@ func EnsureRestoreUser(t *testing.T) {
 // documentation prescribes for oplog replay. Like EnsureBackupUser, it is a no-op without the
 // auth test type.
 func EnsureOplogReplayUser(t *testing.T) {
-	ensureUser(t, testopts.OplogReplayUsername, createOplogReplayUser)
+	ensureOplogReplayUser(t, os.Getenv(testopts.URIEnvVar))
 }
 
-func ensureUser(t *testing.T, username string, create func(*mongo.Client) error) {
+func ensureOplogReplayUser(t *testing.T, uri string) {
+	ensureUser(t, uri, testopts.OplogReplayUsername, createOplogReplayUser)
+}
+
+// DropAdminSystemViews removes admin.system.views. The backup role has no find on it - it
+// grants find on admin's system.users, system.roles, system.js, and system.profile
+// collections, but not on system.views - so its presence makes a dump of the admin database
+// or of everything fail as the tool user. The collection exists on any cluster where a view
+// was ever created in the admin database, and it stays after the views themselves are
+// dropped. Tests that dump admin or the whole cluster call this to state their precondition
+// that it is not there: the collection is dropped only as an empty leftover, and when it
+// still holds view definitions the call fails rather than silently destroying them. It is
+// a no-op without the auth test type: without authentication every connection reads as the
+// tool user's better.
+func DropAdminSystemViews(t *testing.T) {
+	DropAdminSystemViewsForURI(t, os.Getenv(testopts.URIEnvVar))
+}
+
+// DropAdminSystemViewsForURI is DropAdminSystemViews for the cluster the given URI names:
+// a cross-cluster test clears the cluster its dump reads from, which is not necessarily
+// the default one. An empty URI names the default localhost server, like
+// testopts.ToolOptions.
+func DropAdminSystemViewsForURI(t *testing.T, uri string) {
 	t.Helper()
 
 	if !testtype.HasTestType(testtype.AuthTestType) {
 		return
 	}
 
-	if err := createUserIfMissing(t, username, create); err != nil {
+	session, err := GetBareSessionForURI(t, uri)
+	require.NoError(t, err, "connecting as the harness user to drop admin.system.views")
+
+	views := session.Database("admin").Collection("system.views")
+	count, err := views.CountDocuments(t.Context(), bson.D{})
+	require.NoError(t, err, "counting admin.system.views")
+	// The collection only matters here as an empty leftover after the views themselves were
+	// dropped. Definitions still present mean some test left active views in admin: dropping
+	// them would destroy that state, and no dump as the backup role can read past them, so
+	// fail with the real cause rather than doing either.
+	require.Zero(
+		t,
+		count,
+		"admin.system.views should not contain any view definitions",
+	)
+
+	err = views.Drop(t.Context())
+	// A mongos refuses to drop any collection in the admin database, so the precondition cannot
+	// be established on a sharded cluster. That's okay since the sharded CI variants run the
+	// packages in an order where nothing has left admin.system.views behind by the time the
+	// dumps under test run.
+	cmdErr, ok := errors.AsType[mongo.CommandError](err)
+	if !(ok || cmdErr.Name == "IllegalOperation") {
+		require.NoError(t, err, "dropping admin.system.views")
+	}
+}
+
+// ensureUser creates one of the users the tests share when it does not already exist. Existence
+// is re-checked on every call rather than cached: a test that restores admin's users with --drop
+// (TestDumpRestorePreservesAdminUsersAndRoles) can remove a shared user mid-run, and a cached
+// "already created" would leave the later tests failing authentication with no hint why.
+func ensureUser(t *testing.T, uri, username string, create func(*mongo.Client) error) {
+	t.Helper()
+
+	if !testtype.HasTestType(testtype.AuthTestType) {
+		return
+	}
+
+	if err := createUserIfMissing(t, uri, username, create); err != nil {
 		t.Fatalf("could not create the %s user: %v", username, err)
 	}
 }
 
-func createUserIfMissing(t *testing.T, username string, create func(*mongo.Client) error) error {
-	session, err := GetBareSession(t)
+func createUserIfMissing(
+	t *testing.T,
+	uri, username string,
+	create func(*mongo.Client) error,
+) error {
+	session, err := GetBareSessionForURI(t, uri)
 	if err != nil {
 		return fmt.Errorf("connecting as the harness user: %w", err)
 	}
@@ -170,6 +242,30 @@ func createUserIfMissing(t *testing.T, username string, create func(*mongo.Clien
 	}
 
 	return nil
+}
+
+// EnsureSharedUser creates whichever shared test user the given auth names, so a funnel handed
+// an identity does not have to know which one it is. The empty identity of a no-auth run names
+// no user, and a per-test scoped user is its own test's job to create.
+func EnsureSharedUser(t *testing.T, auth options.Auth) {
+	EnsureSharedUserForURI(t, os.Getenv(testopts.URIEnvVar), auth)
+}
+
+// EnsureSharedUserForURI is EnsureSharedUser for the cluster the given URI names. A funnel
+// that hands the tool a URI provisions the shared users on that cluster: the default
+// cluster's users do not exist there, so the tool's authentication would fail. An empty URI
+// names the default localhost server, like testopts.ToolOptions.
+func EnsureSharedUserForURI(t *testing.T, uri string, auth options.Auth) {
+	t.Helper()
+
+	switch auth.Username {
+	case testopts.BackupUsername:
+		ensureBackupUser(t, uri)
+	case testopts.RestoreUsername:
+		ensureRestoreUser(t, uri)
+	case testopts.OplogReplayUsername:
+		ensureOplogReplayUser(t, uri)
+	}
 }
 
 // createUser creates a user holding exactly one built-in role on the admin database.
