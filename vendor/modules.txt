@@ -359,6 +359,8 @@ github.com/mgutz/ansi
 github.com/mitchellh/go-wordwrap
 # github.com/mongodb-labs/migration-tools v0.0.0-20261130204847-27b06691ef3e
 ## explicit; go 1.27
+github.com/mongodb-labs/migration-tools/bsontools
+github.com/mongodb-labs/migration-tools/mongotools
 github.com/mongodb-labs/migration-tools/ringbuf
 github.com/mongodb-labs/migration-tools/synctools
 # github.com/nsf/termbox-go v1.1.2
