@@ -889,6 +889,135 @@ func TestFixDuplicatedLegacyIndexes(t *testing.T) {
 	)
 }
 
+// TestConvertLegacyIndexesSameKeyDifferentOptions restores a generated dump whose metadata
+// defines {foo: ""} with unique: true and {foo: 1} without unique with --convertLegacyIndexes.
+// After legacy key conversion both indexes have the key {foo: 1}, but their specs differ in the
+// unique option, and a server with FCV 5.0+ creates both. Skipping an index because its converted
+// key pattern matches an already-kept index, without comparing options, can silently drop a
+// unique constraint (TOOLS-4503).
+func TestConvertLegacyIndexesSameKeyDifferentOptions(t *testing.T) {
+	session, err := testutil.GetBareSession(t)
+	if err != nil {
+		t.Fatalf("No server available")
+	}
+
+	// Same-key indexes that differ only in the unique option require a server with FCV 5.0+,
+	// which added unique and sparse to the index signature (SERVER-47657). Older servers reject
+	// those pairs, so convertLegacyIndexes keeps skipping same-key indexes there; this test
+	// only applies where the server can create both.
+	fcv := testutil.GetFCV(session)
+	if cmp, err := testutil.CompareFCV(fcv, "5.0"); err != nil || cmp < 0 {
+		t.Skip("Requires server with FCV 5.0 or later")
+	}
+
+	const ns = "indextest.same_key_different_options"
+
+	// The metadata mimics a dump of an index create with a pre-3.4 Server version. `{foo: ""}` is a
+	// legacy spelling of `{foo: 1}`, and the two same-key indexes differ only in the `unique`
+	// option.
+	dumpDir := testDumpDir{
+		dirName: "same_key_different_options",
+		collections: []testCollData{{
+			ns: ns,
+			metadata: bson.D{
+				{Key: "options", Value: bson.D{}},
+				{Key: "indexes", Value: bson.A{
+					bson.D{
+						{Key: "v", Value: int32(1)},
+						{Key: "key", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+						{Key: "name", Value: "_id_"},
+						{Key: "ns", Value: ns},
+					},
+					bson.D{
+						{Key: "v", Value: int32(1)},
+						{Key: "key", Value: bson.D{{Key: "foo", Value: ""}}},
+						{Key: "name", Value: "foo_unique"},
+						{Key: "unique", Value: true},
+						{Key: "ns", Value: ns},
+					},
+					bson.D{
+						{Key: "v", Value: int32(1)},
+						{Key: "key", Value: bson.D{{Key: "foo", Value: int32(1)}}},
+						{Key: "name", Value: "foo_1"},
+						{Key: "ns", Value: ns},
+					},
+				}},
+			},
+		}},
+	}
+
+	require.NoError(t, dumpDir.Create(), "building the dump directory")
+	t.Cleanup(func() {
+		require.NoError(t, dumpDir.Cleanup(), "removing the generated dump directory")
+	})
+
+	restore, err := getRestore(t, testopts.RestoreAuth(), ConvertLegacyIndexesOption)
+	require.NoError(t, err)
+	defer restore.Close()
+
+	testDB := session.Database("indextest")
+	defer func() {
+		require.NoError(t, testDB.Drop(t.Context()))
+	}()
+
+	restore.TargetDirectory = dumpDir.Path()
+	result := restore.Restore()
+	require.NoError(t, result.Err)
+	assert.Zero(t, result.Successes, "the dump contains no documents")
+	assert.Zero(t, result.Failures, "no documents should fail to restore")
+
+	indexCursor, err := testDB.Collection("same_key_different_options").Indexes().List(t.Context())
+	require.NoError(t, err)
+
+	type indexSpec struct {
+		Name   string `bson:"name"`
+		Key    bson.D `bson:"key"`
+		Unique bool   `bson:"unique"`
+	}
+
+	var indexResults []indexSpec
+	require.NoError(t, indexCursor.All(t.Context(), &indexResults))
+
+	indexesByName := make(map[string]indexSpec)
+	for _, index := range indexResults {
+		indexesByName[index.Name] = index
+	}
+
+	// Both same-key indexes must be kept no matter which one the index catalog hands to
+	// mongorestore first, so the test asserts on both indexes by name rather than counting
+	// indexes with the key {foo: 1}.
+	require.Len(
+		t,
+		indexesByName,
+		3,
+		"the _id index and both {foo: 1} indexes (unique and non-unique) should have been created",
+	)
+
+	assert.True(
+		t,
+		bsonutil.IsIndexKeysEqual(indexesByName["foo_unique"].Key, bson.D{{"foo", int32(1)}}),
+		"the unique index should have the key {foo: 1} after legacy key conversion, got %v",
+		indexesByName["foo_unique"].Key,
+	)
+	assert.True(
+		t,
+		indexesByName["foo_unique"].Unique,
+		"the index dumped as {foo: \"\"} with unique: true should be created as a unique index",
+	)
+
+	assert.True(
+		t,
+		bsonutil.IsIndexKeysEqual(indexesByName["foo_1"].Key, bson.D{{"foo", int32(1)}}),
+		"the non-unique index should have the key {foo: 1}, got %v",
+		indexesByName["foo_1"].Key,
+	)
+	assert.False(
+		t,
+		indexesByName["foo_1"].Unique,
+		"the index dumped as {foo: 1} without unique should be created as a non-unique index",
+	)
+}
+
 func TestDeprecatedIndexOptionsOn44FCV(t *testing.T) {
 	session, err := testutil.GetBareSession(t)
 	if err != nil {

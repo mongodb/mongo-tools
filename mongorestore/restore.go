@@ -7,10 +7,12 @@
 package mongorestore
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -515,14 +517,25 @@ func (restore *MongoRestore) convertLegacyIndexes(
 	indexes []*idx.IndexDocument,
 	ns string,
 ) []*idx.IndexDocument {
-	var indexKeys []bson.D
+	// Servers 5.0+ treat unique and sparse as part of the index signature (SERVER-47657), so
+	// they create same-key indexes whose options differ; only there does the dedup compare
+	// options, because skipping such a pair would silently drop an index the server would have
+	// kept. Older servers reject those pairs, so there the dedup keeps skipping every same-key
+	// index rather than failing a restore the server cannot complete. The gate uses the binary
+	// version, not the FCV, because the tools do not track the FCV; a 5.0+ server running at a
+	// lower FCV instead surfaces the server's own rejection of the pair.
+	compareOptions := restore.serverVersion.GTE(db.Version{5, 0, 0})
+
 	var indexesConverted []*idx.IndexDocument
 	for _, index := range indexes {
 		bsonutil.ConvertLegacyIndexKeys(index.Key, ns)
 
 		foundIdenticalIndex := false
-		for _, keys := range indexKeys {
-			if bsonutil.IsIndexKeysEqual(keys, index.Key) {
+		for _, kept := range indexesConverted {
+			if !bsonutil.IsIndexKeysEqual(kept.Key, index.Key) {
+				continue
+			}
+			if !compareOptions || indexSpecsEqual(kept, index) {
 				foundIdenticalIndex = true
 				break
 			}
@@ -531,17 +544,156 @@ func (restore *MongoRestore) convertLegacyIndexes(
 		if foundIdenticalIndex {
 			log.Logvf(
 				log.Always,
-				"index %v contains duplicate key with an existing index after ConvertLegacyIndexKeys, Skipping...",
+				"index %v is a duplicate of an index kept earlier after ConvertLegacyIndexKeys, Skipping...",
 				index.Options["name"],
 			)
 			continue
 		}
 
-		indexKeys = append(indexKeys, index.Key)
-
 		indexesConverted = append(indexesConverted, index)
 	}
 	return indexesConverted
+}
+
+// indexSpecsEqual reports whether two indexes with equal key patterns describe the same index:
+// their options must match, except for the fields that never distinguish one index from another,
+// and their partialFilterExpressions must match. Any other option difference makes the specs
+// distinct, so on servers that create same-key indexes with different options the dedup keeps
+// both and the server decides whether they conflict (TOOLS-4503).
+func indexSpecsEqual(a, b *idx.IndexDocument) bool {
+	return reflect.DeepEqual(
+		indexDistinguishingOptions(a.Options),
+		indexDistinguishingOptions(b.Options),
+	) &&
+		reflect.DeepEqual(
+			normalizedPartialFilter(a.PartialFilterExpression),
+			normalizedPartialFilter(b.PartialFilterExpression),
+		)
+}
+
+var nonDistinguishingIndexOptions = []string{"name", "ns", "v", "background", "safe", "dropDups"}
+
+// indexDistinguishingOptions copies an index's options in a form that mirrors how the server
+// compares index specs. The fields that never distinguish one index from another are dropped:
+// the server ignores the generated name, the namespace, the index version, and the legacy
+// background flag when it decides whether two index specs conflict, CreateIndexes sends
+// ignoreUnknownIndexOptions so the server also drops unknown legacy flags like safe, and the
+// server ignores the deprecated dropDups flag. Everything else is normalized the way the server
+// normalizes it: an option the server defaults to false is dropped when explicitly false, a
+// numeric option widens to a float so the same number spelled int32, int64, or double in two
+// metadata files compares equal, and a collation is sorted by field, since the server parses a
+// collation rather than comparing it as written.
+func indexDistinguishingOptions(options bson.M) bson.M {
+	distinguishing := make(bson.M, len(options))
+	for key, value := range options {
+		if slices.Contains(nonDistinguishingIndexOptions, key) {
+			continue
+		}
+		if isFalseDefault(key, value) {
+			continue
+		}
+		distinguishing[key] = normalizedOptionValue(key, value)
+	}
+	return distinguishing
+}
+
+// isFalseDefault reports whether the option is one the server defaults to false — unique, sparse,
+// hidden, or prepareUnique — and is explicitly set to false, which the server compares the same
+// as the option being absent (SERVER-91562 established this for unique and sparse).
+func isFalseDefault(key string, value any) bool {
+	switch key {
+	case "unique", "sparse", "hidden", "prepareUnique":
+	default:
+		return false
+	}
+	isFalse, isBool := value.(bool)
+	return isBool && !isFalse
+}
+
+// numericIndexOptions lists the index options the server parses as numbers, so the same value
+// can arrive from different metadata spellings as an int32, an int64, or a double.
+var numericIndexOptions = []string{
+	"2dsphereIndexVersion",
+	"bits",
+	"bucketSize",
+	"coarsestIndexedLevel",
+	"expireAfterSeconds",
+	"finestIndexedLevel",
+	"max",
+	"min",
+	"textIndexVersion",
+}
+
+// parsedDocumentOptions lists the index options that hold documents the server parses rather
+// than comparing as written, so their top-level field order never distinguishes two indexes.
+// All of their fields are scalars, so sorting the top level cannot equate different documents.
+var parsedDocumentOptions = []string{"collation", "wildcardProjection"}
+
+// normalizedOptionValue canonicalizes an option value the server parses rather than comparing
+// literally: numeric options widen to float64, and the parsed document options are sorted by
+// field.
+func normalizedOptionValue(key string, value any) any {
+	if slices.Contains(numericIndexOptions, key) {
+		if number, isNumber := numericValue(value); isNumber {
+			return number
+		}
+	}
+	if slices.Contains(parsedDocumentOptions, key) {
+		if doc, isDoc := value.(bson.D); isDoc {
+			return sortedDoc(doc)
+		}
+	}
+	return value
+}
+
+// numericValue widens the number types that can hold an index option's value, including the
+// plain int the tools themselves inject for an inferred 2dsphereIndexVersion. A decimal128 is
+// deliberately left alone: it has no place in these options, and comparing it through its
+// significand alone would equate different values, so it stays literal and any mismatch
+// surfaces as a server error.
+// numericValue widens the number types that can hold an index option's value, including the
+// plain int the tools themselves inject for an inferred 2dsphereIndexVersion. A decimal128 is
+// deliberately left alone: it has no place in these options, and comparing it through its
+// significand alone would equate different values, so it stays literal and any mismatch
+// surfaces as a server error.
+func numericValue(value any) (float64, bool) {
+	switch v := value.(type) {
+	case int:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case float64:
+		return v, true
+	}
+	return 0, false
+}
+
+// normalizedPartialFilter returns a copy of the filter with its top-level fields sorted. A
+// filter's top level is an implicit conjunction of independent predicates, and the server
+// reorders predicates before comparing index specs, so top-level field order never distinguishes
+// two indexes. Only the top level is sorted: inside a nested document, such as a literal object
+// in an equality predicate, field order is significant, and the server does not reorder array
+// contents, so those comparisons stay order-sensitive and any residual difference surfaces as a
+// server error rather than a silently skipped index.
+func normalizedPartialFilter(filter *bson.D) *bson.D {
+	if filter == nil {
+		return nil
+	}
+	sorted := sortedDoc(*filter)
+	return &sorted
+}
+
+// sortedDoc returns a copy of doc with its fields sorted by name, for comparing documents the
+// server parses into a form where field order does not matter: the top level of a filter and a
+// collation.
+func sortedDoc(doc bson.D) bson.D {
+	sorted := slices.Clone(doc)
+	slices.SortStableFunc(sorted, func(x, y bson.E) int {
+		return cmp.Compare(x.Key, y.Key)
+	})
+	return sorted
 }
 
 // stripSimpleCollation removes a redundant simple collation ({locale: "simple"}) from a v:1 index's

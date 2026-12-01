@@ -70,4 +70,5 @@ vendor/pkg
 /mongoimport/testdata/10k1dup10k.json
 /mongorestore/testdata/10k1dup10k.bson
 /mongorestore/testdata/index_collation/test/*
+/mongorestore/testdata/same_key_different_options
 /mongorestore/testdata/txntest/oplog.bson
