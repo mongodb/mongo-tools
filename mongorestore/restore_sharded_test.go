@@ -42,7 +42,13 @@ func TestShardedFullRestore(t *testing.T) {
 	require.NoError(t, err, "can insert the documents")
 
 	dumpDir := t.TempDir()
-	dumpOpts, err := testopts.HarnessToolOptions()
+	// The dump needs the config database, whose system.sessions the backup role cannot
+	// read, so it runs as the anyAction-on-anyResource user the config-dump tests also use.
+	testutil.EnsureSharedUser(t, testopts.OplogReplayAuth())
+	dumpOpts, err := testopts.ToolOptions(
+		os.Getenv(testopts.URIEnvVar),
+		testopts.OplogReplayAuth(),
+	)
 	require.NoError(t, err, "can build the dump options")
 	require.NoError(
 		t,
@@ -56,8 +62,7 @@ func TestShardedFullRestore(t *testing.T) {
 
 	require.NoError(t, coll.Database().Drop(context.Background()), "can drop the restore target")
 
-	restoreOpts, err := testopts.HarnessToolOptions()
-	require.NoError(t, err, "can build the restore options")
+	restoreOpts := baseRestoreOpts(t)
 	require.ErrorContains(
 		t,
 		runRestoreFromOptions(t, restoreOpts, dumpDir, nil),
@@ -67,8 +72,7 @@ func TestShardedFullRestore(t *testing.T) {
 
 	require.NoError(t, os.RemoveAll(configDir), "can remove the config dump from the dump")
 
-	restoreOpts, err = testopts.HarnessToolOptions()
-	require.NoError(t, err, "can build the restore options")
+	restoreOpts = baseRestoreOpts(t)
 	require.NoError(
 		t,
 		runRestoreFromOptions(t, restoreOpts, dumpDir, nil),
