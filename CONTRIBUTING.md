@@ -194,6 +194,10 @@ binaries in `./bin`, which `scripts/download-mongod-and-shell.sh` puts there via
 ```
 # one-time: download the server binaries into ./bin
 $> MONGO_VERSION=8.0 ./scripts/download-mongod-and-shell.sh
+# The cluster starts with authentication enabled and creates the bootstrap user, whose
+# credentials default to fixed values; the tests connect as it, and it creates the users
+# the tools under test run as. Use --skip-auth to start the cluster without
+# authentication instead.
 # standalone mongod (the default)
 $> ./scripts/start-test-cluster.sh
 # three-node replica set
@@ -209,6 +213,11 @@ sharded topology) instead.
 The runner will pick random free ports for the cluster and print out a connection string when it's
 done. Setting that connection string in the `TOOLS_TESTING_MONGOD` env var will make the tests use
 this cluster.
+
+An authenticated cluster also needs its credentials when running the tests: export
+`TOOLS_TESTING_AUTH_USERNAME` and `TOOLS_TESTING_AUTH_PASSWORD` (harness / harnessPassword, the
+script's defaults), and pass `-auth=true` to the `test:*` targets, which enables the authenticated
+test paths (a bare `go test` needs `TOOLS_TESTING_AUTH=1` set instead).
 
 Stop the cluster with `./scripts/stop-test-cluster.sh`.
 

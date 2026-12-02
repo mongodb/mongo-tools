@@ -57,7 +57,8 @@ go run build.go test:kerberos                 # -tags kerberos; requires Kerbero
 go run build.go test:awsauth                  # -tags awsauth; requires AWS auth setup
 ```
 
-Optional flags for `test:integration`: `ssl=true`, `auth=true`, `race=true`.
+Optional flags for `test:integration` and `test:sharded-integration`: `-ssl=true`, `-auth=true`,
+`-race=true`.
 
 A test file that contains tests must start with a `//go:build` line naming its tags: `unit`,
 `integration`, `sharded`, `kerberos`, or `awsauth` (`integration || sharded` for the integration
@@ -78,6 +79,9 @@ Before running integration or sharded integration tests, start a server with `mo
 through the scripts in `scripts/`. These servers are not started automatically by the test runner.
 
 ```bash
+# The cluster starts with authentication enabled and creates the bootstrap user, whose
+# credentials default to fixed values; the tests connect as it and create the tool users
+# as it. Use --skip-auth to start the cluster without authentication instead.
 ./scripts/start-test-cluster.sh                    # standalone mongod
 ./scripts/start-test-cluster.sh --topology=replset # three-node replica set
 ./scripts/start-test-cluster.sh --topology=sharded # two-shard cluster with a mongos
@@ -85,7 +89,10 @@ through the scripts in `scripts/`. These servers are not started automatically b
 
 The runner allocates free ports, so it prints a connection string instead of using a fixed
 `localhost:33333`. Export it (the script prints the exact `export TOOLS_TESTING_MONGOD='...'` line)
-before running the tests. Stop the cluster with `./scripts/stop-test-cluster.sh`.
+before running the tests. An authenticated cluster needs its credentials for the test run as well:
+`TOOLS_TESTING_AUTH_USERNAME` and `TOOLS_TESTING_AUTH_PASSWORD` (harness / harnessPassword, the
+script's defaults), plus `-auth=true` on the `test:*` targets or `TOOLS_TESTING_AUTH=1` for a bare
+`go test`. Stop the cluster with `./scripts/stop-test-cluster.sh`.
 
 A test that writes directly to `local.oplog.rs` needs a **standalone** `mongod` — those writes are
 rejected on a replica set member. Note that Evergreen's `integration-*-cluster` variants are replica
