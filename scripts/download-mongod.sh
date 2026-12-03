@@ -77,6 +77,3 @@ mkdir -p "${REPO_ROOT:?}/bin"
 mv "$SERVER_DIR"/bin/* "${REPO_ROOT:?}/bin/"
 rm -rf "$SERVER_DIR"
 chmod +x "${REPO_ROOT:?}"/bin/*
-
-# The jstestshell is not something mongodb-downloader handles; the legacy JS tests still need it.
-$GO_EXEC_PREFIX go run release/release.go download-shell
