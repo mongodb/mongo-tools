@@ -18,7 +18,7 @@ example:
   commands:
     - func: "fetch source"
     - command: expansions.update
-    - func: "download mongod and shell"
+    - func: "download mongod"
       vars:
         mongo_version: "8.3.0-rc4"
     - func: "start mongod"

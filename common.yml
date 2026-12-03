@@ -249,7 +249,7 @@ functions:
   #  Disaggregated Storage (DSC) setup  #
   #######################################
   # A DSC cluster pulls the SLS container images from a private ECR registry, which needs an IAM
-  # role in the account that owns it. The task's "download mongod and shell" call (with disagg set)
+  # role in the account that owns it. The task's "download mongod" call (with disagg set)
   # fetches the DSC binaries and SLS files before this runs.
 
   "start dsc cluster":
@@ -356,7 +356,7 @@ functions:
         display_name: "Test cluster data files"
         optional: true
 
-  "download mongod and shell":
+  "download mongod":
     - command: github.generate_token
       params:
         owner: 10gen
@@ -389,7 +389,7 @@ functions:
           - src/github.com/mongodb/mongo-tools/etc/mise.run.sh
           - src/github.com/mongodb/mongo-tools/scripts/mise-version.txt
           - src/github.com/mongodb/mongo-tools/scripts/functions.sh
-          - src/github.com/mongodb/mongo-tools/scripts/download-mongod-and-shell.sh
+          - src/github.com/mongodb/mongo-tools/scripts/download-mongod.sh
           - src/github.com/mongodb/mongo-tools/scripts/remove-mise-version-aliases.py
         name: mongodb-downloader
         remote_path: mongo-tools/mise-cache
@@ -405,7 +405,7 @@ functions:
         binary: bash
         working_dir: src/github.com/mongodb/mongo-tools
         args:
-          - "./scripts/download-mongod-and-shell.sh"
+          - "./scripts/download-mongod.sh"
         env:
           AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
           AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
@@ -439,7 +439,7 @@ functions:
           - src/github.com/mongodb/mongo-tools/etc/mise.run.sh
           - src/github.com/mongodb/mongo-tools/scripts/mise-version.txt
           - src/github.com/mongodb/mongo-tools/scripts/functions.sh
-          - src/github.com/mongodb/mongo-tools/scripts/download-mongod-and-shell.sh
+          - src/github.com/mongodb/mongo-tools/scripts/download-mongod.sh
           - src/github.com/mongodb/mongo-tools/scripts/remove-mise-version-aliases.py
         name: mongodb-downloader
         paths:
@@ -787,19 +787,10 @@ functions:
         args:
           - "./scripts/setup-aws-auth-assume-role.sh"
         env:
+          EVG_WORKDIR: ${workdir}
           TOOLS_TESTING_MONGOD: ${TOOLS_TESTING_MONGOD}
-    - command: subprocess.exec
-      type: test
-      params:
-        # binary must be bash (with the script passed via args), not the script
-        # directly: Windows can't execute a shebang script as a native binary.
-        binary: bash
-        silent: true
-        working_dir: src/github.com/mongodb/mongo-tools
-        args:
-          - "./scripts/build-aws-auth-mongod-uri.sh"
-        env:
-          TOOLS_TESTING_MONGOD: ${TOOLS_TESTING_MONGOD}
+          TOOLS_TESTING_AUTH_USERNAME: ${TOOLS_TESTING_AUTH_USERNAME}
+          TOOLS_TESTING_AUTH_PASSWORD: ${TOOLS_TESTING_AUTH_PASSWORD}
 
   "create evergreen config file":
     - command: subprocess.exec
@@ -903,7 +894,7 @@ pre:
           value: "mongosync-coverage-binary"
   # Bump these to force-invalidate the mise Evergreen caches (see the "install mise and go",
   # "install node and mongodb-runner", "install mise-managed tools", and the mongodb-downloader
-  # cache in the "download mongod and shell" function).
+  # cache in the "download mongod" function).
   - command: expansions.update
     params:
       updates:
@@ -1076,7 +1067,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.2"
       - func: "install node and mongodb-runner"
@@ -1097,7 +1088,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.2"
       - func: "install node and mongodb-runner"
@@ -1118,7 +1109,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.4"
       - func: "install node and mongodb-runner"
@@ -1139,7 +1130,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.4"
       - func: "install node and mongodb-runner"
@@ -1160,7 +1151,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.4"
       - func: "install node and mongodb-runner"
@@ -1181,7 +1172,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "5.0"
       - func: "install node and mongodb-runner"
@@ -1202,7 +1193,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "5.0"
       - func: "install node and mongodb-runner"
@@ -1223,7 +1214,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "5.0"
       - func: "install node and mongodb-runner"
@@ -1244,7 +1235,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "5.0"
       - func: "install node and mongodb-runner"
@@ -1263,7 +1254,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "6.0"
       - func: "install node and mongodb-runner"
@@ -1284,7 +1275,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "6.0"
       - func: "install node and mongodb-runner"
@@ -1305,7 +1296,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "6.0"
       - func: "install node and mongodb-runner"
@@ -1326,7 +1317,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "6.0"
       - func: "install node and mongodb-runner"
@@ -1345,7 +1336,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "7.0"
       - func: "install node and mongodb-runner"
@@ -1366,7 +1357,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "7.0"
       - func: "install node and mongodb-runner"
@@ -1387,7 +1378,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "7.0"
       - func: "install node and mongodb-runner"
@@ -1408,7 +1399,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "7.0"
       - func: "install node and mongodb-runner"
@@ -1427,7 +1418,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.0"
       - func: "install node and mongodb-runner"
@@ -1448,7 +1439,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.0"
       - func: "install node and mongodb-runner"
@@ -1469,7 +1460,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.0"
       - func: "install node and mongodb-runner"
@@ -1490,7 +1481,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.0"
       - func: "install node and mongodb-runner"
@@ -1509,7 +1500,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.2.0"
       - func: "install node and mongodb-runner"
@@ -1530,7 +1521,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.2.0"
       - func: "install node and mongodb-runner"
@@ -1551,7 +1542,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.2.0"
       - func: "install node and mongodb-runner"
@@ -1572,7 +1563,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.2.0"
       - func: "install node and mongodb-runner"
@@ -1591,7 +1582,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.3.0-rc4"
       - func: "install node and mongodb-runner"
@@ -1612,7 +1603,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.3.0-rc4"
       - func: "install node and mongodb-runner"
@@ -1633,7 +1624,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.3.0-rc4"
       - func: "install node and mongodb-runner"
@@ -1654,7 +1645,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.3.0-rc4"
       - func: "install node and mongodb-runner"
@@ -1676,7 +1667,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0"
       - func: "install node and mongodb-runner"
@@ -1697,7 +1688,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0-rc0"
       - func: "install node and mongodb-runner"
@@ -1718,7 +1709,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0-rc0"
       - func: "install node and mongodb-runner"
@@ -1739,7 +1730,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0-rc0"
       - func: "install node and mongodb-runner"
@@ -1760,7 +1751,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           edition: "enterprise"
           mongo_version: "9.0.0-rc0"
@@ -1784,7 +1775,7 @@ tasks:
       - func: "run make target"
         vars:
           target: build
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.1-dsc"
           disagg: "true"
@@ -1804,7 +1795,7 @@ tasks:
     commands:
       - func: "fetch source"
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0-rc0"
       - func: "install node and mongodb-runner"
@@ -1816,7 +1807,7 @@ tasks:
       - func: "run make target"
         vars:
           target: build
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.1-dsc"
           disagg: "true"
@@ -1833,7 +1824,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.4"
       - func: "install node and mongodb-runner"
@@ -1853,7 +1844,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "5.0"
       - func: "install node and mongodb-runner"
@@ -1873,7 +1864,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "6.0"
       - func: "install node and mongodb-runner"
@@ -1893,7 +1884,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "7.0"
       - func: "install node and mongodb-runner"
@@ -1913,7 +1904,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.0"
       - func: "install node and mongodb-runner"
@@ -1933,7 +1924,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.2.0"
       - func: "install node and mongodb-runner"
@@ -1953,7 +1944,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "8.3.0"
       - func: "install node and mongodb-runner"
@@ -1973,7 +1964,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0"
       - func: "install node and mongodb-runner"
@@ -1995,7 +1986,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "9.0.0"
       - func: "install node and mongodb-runner"
@@ -2016,7 +2007,7 @@ tasks:
       - func: "fetch source"
       - command: expansions.update
       - func: "install mise and go"
-      - func: "download mongod and shell"
+      - func: "download mongod"
         vars:
           mongo_version: "4.4"
       - func: "install node and mongodb-runner"
