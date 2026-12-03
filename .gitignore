@@ -40,7 +40,6 @@ dsc-cluster/
 /mongodump/*/test/
 node_modules
 /release.*
-/report.json
 /rpm_build
 /sbom.json
 /silkbomb.env
@@ -48,10 +47,6 @@ tags
 /temp*
 /test-cluster/
 test/**/*.json
-test/qa-tests/[0-9]*
-test/qa-tests/install_compass
-test/qa-tests/mongo*
-test/qa-tests/venv
 testing_output/
 vendor/pkg
 
