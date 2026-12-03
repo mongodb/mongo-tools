@@ -40,7 +40,6 @@ You'll want to make sure to update the version in:
 - the name of the task
 - the task tags
 - the `mongo_version` variable
-- (if present) the `load_libs_version` variable
 
 We need to release the tools before the relevant server version has actually happened, which means
 that the `mongo_version` will likely be a pre-release version like `8.3.0-alpha6` or `8.3.0-rc0`.
@@ -57,22 +56,6 @@ To make the tests work, you also need to add a release-sourced entry for the new
 not shipped yet, set `release_spec` to the exact pre-release to test (for example, `9.0.0-rc0`).
 Then run `mongodb-downloader update` and commit the regenerated
 [etc/mongodb-downloader-s3-artifacts.json](./etc/mongodb-downloader-s3-artifacts.json).
-
-### Adjust load libs
-
-For the legacy JS tests running on server versions 8.1+, we need to shim some code that was removed
-from the server repo. The shim code for each version lives in
-[test/shell_common/libs/](./test/shell_common/libs/), in a filename called `load_libs-<VERSION>.js`
-(where the version is something like `8.3`). You can start by copying the file for the previous
-version.
-
-You may need to add/adjust code in the load-libs files if the tests fail; that usually happens
-because some test code has been removed from the server repo. For the 8.3 release, it was sufficient
-to go back to the 8.2 server code and pull the relevant code and copy it into our shim.
-
-(This process is admittedly not great; we're in the process of rewriting these JS tests into Go.
-If/when we finish doing that, then we won't need any of this code at all, since they'll just be
-normal integration tests.)
 
 ## Write code for new version
 
