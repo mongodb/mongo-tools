@@ -34,15 +34,11 @@ AUTH_PASSWORD="${AUTH_PASSWORD:-harnessPassword}"
 EVG_EXPANSION_VAR="${EVG_EXPANSION_VAR:-}"
 
 # AWS auth has no static user, but the runner authenticates as an admin to verify the server came up,
-# so it needs one. Create a bootstrap SCRAM user; the AWS auth test ignores it and authenticates with
-# its own MONGODB-AWS URI. AWS auth also requires an Enterprise server, so this path only runs in CI.
+# so it needs one. Create a bootstrap SCRAM user; the AWS auth setup connects as it to create the
+# $external user the tests authenticate as. AWS auth also requires an Enterprise server, so this
+# path only runs in CI.
 if [ "$AWS_AUTH" = "true" ]; then
-    # aws_e2e_assume_role.js authenticates as this user to create the $external AWS user, and the
-    # runner needs an admin user to verify the server came up, so use the credentials that script
-    # expects. AWS auth also requires an Enterprise server, so this path only runs in CI.
     SKIP_AUTH=false
-    AUTH_USERNAME=bob
-    AUTH_PASSWORD=pwd123
 fi
 ADDITIONAL_ARGS="${ADDITIONAL_ARGS:-}"
 EXTRA_MONGOD_ARGS=()
@@ -62,7 +58,7 @@ An option with a value can be written as either "--opt value" or "--opt=value".
 Options:
   --topology standalone|replset|sharded   Cluster topology (default standalone)
   --bin-dir <dir>                         Directory with the mongod/mongos binaries to run (default
-                                          ./bin, populated by scripts/download-mongod-and-shell.sh)
+                                          ./bin, populated by scripts/download-mongod.sh)
   --id <id>                               Cluster id, also used by stop (default tools-test)
   --shards <n>                            Number of shards for the sharded topology (default 2)
   --secondaries <n>                       Number of secondaries per replica set (default 2)
@@ -156,7 +152,7 @@ CA_FILE_NATIVE="$(native_path "${CA_FILE:?}")"
 CERT_FILE_NATIVE="$(native_path "${CERT_FILE:?}")"
 
 # The runner never downloads the server itself; the binaries come from mongodb-downloader via
-# scripts/download-mongod-and-shell.sh, which puts them in ./bin. `--bin-dir` exists to point at
+# scripts/download-mongod.sh, which puts them in ./bin. `--bin-dir` exists to point at
 # some other server build.
 EXTENSION=
 if [ -f "${REPO_ROOT:?}/bin/mongod.exe" ]; then
@@ -167,7 +163,7 @@ if [ -z "$BIN_DIR" ] && [ -f "${REPO_ROOT:?}/bin/mongod${EXTENSION:-}" ]; then
 fi
 if [ -z "$BIN_DIR" ]; then
     echo "no mongod to run: pass --bin-dir, or download a server into ./bin with" >&2
-    echo "MONGO_VERSION=<version> ./scripts/download-mongod-and-shell.sh" >&2
+    echo "MONGO_VERSION=<version> ./scripts/download-mongod.sh" >&2
     exit 1
 fi
 
