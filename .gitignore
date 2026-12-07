@@ -62,6 +62,8 @@ vendor/pkg
 
 # Exceptions to the testdata un-ignore above: fixtures these tests generate at run time, which must
 # not be committed.
+/.local/
+/common/testdata/lib/
 /mongoimport/testdata/10k1dup10k.json
 /mongorestore/testdata/10k1dup10k.bson
 /mongorestore/testdata/index_collation/test/*

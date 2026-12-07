@@ -12,8 +12,8 @@
 # a docker compose project and, on a first run, several minutes of SLS image pulls.
 #
 # Prerequisites: docker compose v2, python3, `mise install` for mongodb-runner, and the DSC binaries
-# already extracted under dsc-cluster/server. The "download mongod and shell" Evergreen function
-# fetches them; locally, run scripts/download-mongod-and-shell.sh with MONGO_VERSION=9.1-dsc and
+# already extracted under dsc-cluster/server. The "download mongod" Evergreen function
+# fetches them; locally, run scripts/download-mongod.sh with MONGO_VERSION=9.1-dsc and
 # DISAGG=true first.
 #
 # Use scripts/stop-dsc-cluster.sh to stop the cluster.
@@ -54,7 +54,7 @@ if ! "${RUNNER[@]}" --help >/dev/null 2>&1; then
     exit 1
 fi
 
-# The DSC binaries and SLS files are downloaded by the "download mongod and shell" Evergreen function
+# The DSC binaries and SLS files are downloaded by the "download mongod" Evergreen function
 # before this script runs.
 
 mkdir -p "${CLUSTER_DIR:?}" "${LOG_DIR:?}"

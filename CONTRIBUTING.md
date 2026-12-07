@@ -93,7 +93,7 @@ The DSC binaries are not downloaded for you; fetch them first (this needs a prof
 the S3 bucket holding the Server build):
 
 ```
-MONGO_VERSION=9.1-dsc DISAGG=true ./scripts/download-mongod-and-shell.sh
+MONGO_VERSION=9.1-dsc DISAGG=true ./scripts/download-mongod.sh
 ```
 
 Then start the cluster:
@@ -189,11 +189,11 @@ all of these other files that need to be updated when dependencies change.
 ## Testing
 
 You will need a MongoDB server to run the integration tests locally. The cluster scripts run the
-binaries in `./bin`, which `scripts/download-mongod-and-shell.sh` puts there via mongodb-downloader:
+binaries in `./bin`, which `scripts/download-mongod.sh` puts there via mongodb-downloader:
 
 ```
 # one-time: download the server binaries into ./bin
-$> MONGO_VERSION=8.0 ./scripts/download-mongod-and-shell.sh
+$> MONGO_VERSION=8.0 ./scripts/download-mongod.sh
 # The cluster starts with authentication enabled and creates the bootstrap user, whose
 # credentials default to fixed values; the tests connect as it, and it creates the users
 # the tools under test run as. Use --skip-auth to start the cluster without
