@@ -237,15 +237,6 @@ functions:
         LOAD_LIBS_VERSION: ${load_libs_version}
         TEST_PATH: ${test_path}
 
-  "run qa-tests":
-    command: subprocess.exec
-    params:
-      binary: bash
-      working_dir: src/github.com/mongodb/mongo-tools
-      args:
-        - "./scripts/run_qa.sh"
-      add_expansions_to_env: true
-
   "run make target":
     - command: subprocess.exec
       type: test
@@ -470,12 +461,6 @@ functions:
           - .local/share/mise
         remote_path: mongo-tools/mise-cache
 
-  "get buildnumber":
-    command: keyval.inc
-    params:
-      key: "${build_variant}_tools"
-      destination: "builder_num"
-
   "setup integration test":
     command: subprocess.exec
     params:
@@ -490,24 +475,6 @@ functions:
       env:
         KERBEROS_KEYTAB: ${kerberos_keytab}
         RUN_KINIT: ${run_kinit}
-
-  "setup credentials":
-    command: subprocess.exec
-    params:
-      # binary must be bash (with the script passed via args), not the script
-      # directly: Windows can't execute a shebang script as a native binary.
-      binary: bash
-      working_dir: src/github.com/mongodb/mongo-tools
-      silent: true
-      args:
-        - "./scripts/setup-credentials.sh"
-      env:
-        BUILDER_NUM: ${builder_num}
-        BUILD_VARIANT: ${build_variant}
-        EXECUTION: ${execution}
-        PASSWD: ${passwd}
-        SLAVE: ${slave}
-        TASK_NAME: ${task_name}
 
   # The script starts an auth-enabled server and creates the bootstrap user that test setup and
   # assertions authenticate as; the tools under test use their own users, created by the tests
@@ -933,7 +900,7 @@ pre:
         # This script intentionally doesn't set errexit or pipefail, since these commands can fail and that's ok.
         set -o verbose
 
-        ${killall_mci|pkill -9 mongo; pkill -9 mongodump; pkill -9 mongoexport; pkill -9 mongoimport; pkill -9 mongofiles; pkill -9 mongorestore; pkill -9 mongostat; pkill -9 mongotop; pkill -9 mongod; pkill -9 mongos; pkill -f buildlogger.py; pkill -f smoke.py} >/dev/null 2>&1
+        ${killall_mci|pkill -9 mongo; pkill -9 mongodump; pkill -9 mongoexport; pkill -9 mongoimport; pkill -9 mongofiles; pkill -9 mongorestore; pkill -9 mongostat; pkill -9 mongotop; pkill -9 mongod; pkill -9 mongos} >/dev/null 2>&1
         rm -rf src /data/db/*
         exit 0
   # Extra pre steps needed for mongodump passthrough.
@@ -964,10 +931,6 @@ pre:
           value: v1
 
 post:
-  # attach.results works for jstests, gotest.parse_files for golang tests
-  - command: attach.results
-    params:
-      file_location: src/github.com/mongodb/mongo-tools/report.json
   - command: gotest.parse_files
     params:
       files: ["src/github.com/mongodb/mongo-tools/testing_output/*.suite"]
@@ -982,7 +945,7 @@ post:
         # This script intentionally doesn't set errexit or pipefail, since these commands can fail and that's ok.
         set -o verbose
 
-        ${killall_mci|pkill -9 mongo; pkill -9 mongodump; pkill -9 mongoexport; pkill -9 mongoimport; pkill -9 mongofiles; pkill -9 mongorestore; pkill -9 mongostat; pkill -9 mongotop; pkill -9 mongod; pkill -9 mongos; pkill -f buildlogger.py; pkill -f smoke.py} >/dev/null 2>&1
+        ${killall_mci|pkill -9 mongo; pkill -9 mongodump; pkill -9 mongoexport; pkill -9 mongoimport; pkill -9 mongofiles; pkill -9 mongorestore; pkill -9 mongostat; pkill -9 mongotop; pkill -9 mongod; pkill -9 mongos} >/dev/null 2>&1
         exit 0
   - command: shell.exec
     params:
@@ -2103,8 +2066,6 @@ tasks:
     tags: ["4.2", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2120,8 +2081,6 @@ tasks:
     tags: ["4.4", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2137,8 +2096,6 @@ tasks:
     tags: ["5.0", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2154,8 +2111,6 @@ tasks:
     tags: ["6.0", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2171,8 +2126,6 @@ tasks:
     tags: ["7.0", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2188,8 +2141,6 @@ tasks:
     tags: ["8.0", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2205,8 +2156,6 @@ tasks:
     tags: ["8.2", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2223,8 +2172,6 @@ tasks:
     tags: ["8.3", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2241,8 +2188,6 @@ tasks:
     tags: ["9.0", "no-race", "required-for-merge-queue"]
     commands:
       - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
       - func: "install mise and go"
       - func: "download mongod and shell"
         vars:
@@ -2280,204 +2225,6 @@ tasks:
             - "./scripts/lint.sh"
           env:
             EVG_WORKDIR: ${workdir}
-
-  - name: qa-tests-5.0
-    tags: ["5.0", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "5.0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-6.0
-    tags: ["6.0", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "6.0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-7.0
-    tags: ["7.0", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "7.0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-8.0
-    tags: ["8.0", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "8.0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-8.2
-    tags: ["8.2", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "8.2.0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-8.3
-    tags: ["8.3", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "8.3.0-rc4"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-9.0
-    tags: ["9.0", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "9.0.0-rc0"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-4.4
-    tags: ["4.4", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "4.4"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-tests-4.2
-    tags: ["4.2", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "4.2"
-      - func: "run make target"
-        vars:
-          target: build
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "core${resmoke_use_tls}"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-dump-restore-with-archiving-4.4
-    tags: ["4.4", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "4.4"
-      - func: "run make target"
-        vars:
-          target: build -tools=mongodump,mongorestore
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "restore_archive"
-          excludes: "requires_unstable,${excludes}"
-
-  - name: qa-dump-restore-with-gzip-4.4
-    tags: ["4.4", "no-race", "required-for-merge-queue"]
-    commands:
-      - func: "fetch source"
-      - func: "get buildnumber"
-      - func: "setup credentials"
-      - func: "install mise and go"
-      - func: "download mongod and shell"
-        vars:
-          mongo_version: "4.4"
-      - func: "run make target"
-        vars:
-          target: build -tools=mongodump,mongorestore
-      - func: "run qa-tests"
-        vars:
-          resmoke_suite: "restore_gzip"
-          excludes: "requires_unstable,${excludes}"
 
   - name: unit
     tags: ["required-for-merge-queue"]
@@ -2755,9 +2502,7 @@ buildvariants:
     run_on:
       - rhel8.10-large
     expansions:
-      resmoke_use_tls: _tls
       run_kinit: true
-      resmoke_args: --jobs 4
     tasks:
       - name: "unit"
       - name: ".4.2"
@@ -2783,9 +2528,7 @@ buildvariants:
       - rhel8.10-large
     expansions:
       testArgs: "-race=true"
-      resmoke_use_tls: _tls
       run_kinit: true
-      resmoke_args: --jobs 4
     tasks:
       - name: "unit"
       # The JS tests run via resmoke build the tools with the plain `build` target and run them as
@@ -2933,8 +2676,6 @@ buildvariants:
     expansions:
       mongo_target: "windows"
       python_binary: "/cygdrive/c/python/Python311/python"
-      resmoke_args: --jobs 4
-      resmoke_use_tls: _tls
       excludes: requires_large_ram,requires_mongo_24
       preproc_gpm: "perl -pi -e 's/\\r\\n/\\n/g' "
     tasks:
@@ -3253,7 +2994,7 @@ github_pr_aliases:
   # Run all integration tests on one variant. We pick RHEL 8.10 because it's
   # a relatively recent platform that supports a wide range of servers.
   - variant: "^rhel8_10$"
-    task: "^(aws-auth|integration|kerberos|legacy|qa-dump-restore|qa-tests)"
+    task: "^(aws-auth|integration|kerberos|legacy)"
   # Run the integration tests against a disaggregated-storage cluster.
   - variant: "^ubuntu2204-arm64-dsc$"
     task: ".*"
