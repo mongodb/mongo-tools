@@ -594,6 +594,7 @@ functions:
           GARASIGN_USERNAME: ${garasign_username}
           MACOS_NOTARY_KEY: ${MACOS_NOTARY_KEY}
           MACOS_NOTARY_SECRET: ${MACOS_NOTARY_SECRET}
+          MACOS_NOTARY_URL: ${macos_notary_url}
 
   "upload signed release artifacts":
     # temporary workaround for TOOLS-2606
