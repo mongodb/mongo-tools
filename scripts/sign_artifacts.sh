@@ -76,7 +76,11 @@ macos_sign_maybe_notarize() {
     macnotary_dir=darwin_${myarch}
     zip_filename=${macnotary_dir}.zip
 
-    curl -LO "https://macos-notary-1628249594.s3.amazonaws.com/releases/client/v3.3.3/$zip_filename"
+    macnotary_version=v3.11.2
+    # Notary service URL: MACOS_NOTARY_URL env (Evergreen expansion macos_notary_url) if set, otherwise the default.
+    macnotary_url="${MACOS_NOTARY_URL:-https://dev.macos-notary.build.10gen.cc/api}"
+
+    curl -LO "https://macos-notary-1628249594.s3.amazonaws.com/releases/client/${macnotary_version}/$zip_filename"
     unzip "$zip_filename"
     chmod 0755 "./$macnotary_dir/macnotary"
     "./$macnotary_dir/macnotary" -v
@@ -89,7 +93,7 @@ macos_sign_maybe_notarize() {
         --task-id "$EVG_TASK_ID" \
         --file "$PWD/unsigned.zip" \
         --mode "${notary_mode}" \
-        --url https://dev.macos-notary.build.10gen.cc/api \
+        --url "$macnotary_url" \
         --bundleId com.mongodb.mongotools \
         --out-path "$PWD/$pkgname.zip"
 }
