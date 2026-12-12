@@ -10,6 +10,7 @@ package archive
 
 import (
 	"bytes"
+	"compress/gzip"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -276,7 +277,73 @@ func makeOuts(
 	}
 }
 
-func buildSingleIntentArchive(t *testing.T, singleIntent *intents.Intent) *closingBuffer {
+func TestArchiveBatchAcrossLargeDocument(t *testing.T) {
+	intent := testIntents[0]
+	small, err := bson.Marshal(testDoc{Bar: 1})
+	require.NoError(t, err)
+	large, err := bson.Marshal(bson.M{"payload": make([]byte, 128*1024)})
+	require.NoError(t, err)
+	demux := &Demultiplexer{currentNamespace: intent.Namespace()}
+	out := &RegularCollectionReceiver{Demux: demux, Origin: intent.Namespace()}
+	require.NoError(t, out.Open())
+
+	docs := [][]byte{small, small, large, small}
+	var group errgroup.Group
+	group.Go(func() error {
+		defer out.End()
+		for _, doc := range docs {
+			if err := demux.BodyBSON(doc); err != nil {
+				return err
+			}
+		}
+		return demux.flushBatch()
+	})
+	defer out.Close()
+	first := make([]byte, len(small)*2)
+	n, err := out.Read(first)
+	require.NoError(t, err)
+	require.Equal(t, len(first), n, "small documents should share a handoff")
+	require.Equal(t, bytes.Join(docs[:2], nil), first)
+	source := db.NewBSONSource(out)
+	require.Equal(t, large, source.LoadNext(), "large document should follow the batch intact")
+	require.Equal(t, small, source.LoadNext(), "final partial batch should be delivered")
+	require.NoError(t, source.Close())
+	require.NoError(t, group.Wait())
+}
+
+func BenchmarkGzipArchiveRead(b *testing.B) {
+	intent := testIntents[0]
+	data := buildSingleIntentArchive(b, intent)
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := writer.Write(data.Bytes())
+	require.NoError(b, err)
+	require.NoError(b, writer.Close())
+	b.SetBytes(int64(data.Len()))
+	buf := make([]byte, db.MaxBSONSize)
+	for b.Loop() {
+		reader, err := gzip.NewReader(bytes.NewReader(compressed.Bytes()))
+		require.NoError(b, err)
+		demux := &Demultiplexer{In: reader, NamespaceStatus: declaredNamespaces(intent)}
+		out := &RegularCollectionReceiver{Demux: demux, Origin: intent.Namespace()}
+		out.TakeIOBuffer(buf)
+		require.NoError(b, out.Open())
+		source := db.NewBSONSource(out)
+		var group errgroup.Group
+		group.Go(demux.Run)
+		count := 0
+		for source.LoadNext() != nil {
+			count++
+		}
+		require.NoError(b, source.Close())
+		require.NoError(b, group.Wait())
+		require.NoError(b, source.Err())
+		require.Equal(b, testDocCount, count)
+		require.NoError(b, reader.Close())
+	}
+}
+
+func buildSingleIntentArchive(t testing.TB, singleIntent *intents.Intent) *closingBuffer {
 	var err error
 
 	buf := &closingBuffer{bytes.Buffer{}}
@@ -360,13 +427,12 @@ func TestTOOLS2403(t *testing.T) {
 	})
 
 	// Read all the documents, but don't read past into EOF.
-	bs := make([]byte, db.MaxBSONSize)
+	muxOut.TakeIOBuffer(make([]byte, db.MaxBSONSize))
+	source := db.NewBSONSource(muxOut)
 	for range testDocCount {
-		_, err := muxOut.Read(bs)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NotNil(source.LoadNext(), "expected a complete BSON document")
 	}
+	require.NoError(source.Err())
 
 	// Closing the intent before reading EOF should not deadlock.
 	muxOut.Close()
