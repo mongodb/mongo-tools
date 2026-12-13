@@ -14,10 +14,23 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+const (
+	// defaultBSONSourceBufSize is the initial read buffer for NewBSONSource. 128 KiB is
+	// large enough to absorb 64 KiB archive demux chunks in a single Read without an eager
+	// 16 MiB allocation per collection, and grows on demand up to MaxBSONSize.
+	defaultBSONSourceBufSize = 128 * 1024
+
+	maxConsecutiveEmptyReads = 100
+)
+
 // BSONSource reads documents from the underlying io.ReadCloser, Stream which
 // wraps a stream of BSON documents.
 type BSONSource struct {
 	reusableBuf []byte
+	readPos     int
+	readEnd     int
+	readEOF     bool
+	readErr     error
 	Stream      io.ReadCloser
 	err         error
 	MaxBSONSize uint32
@@ -39,12 +52,19 @@ type RawDocSource interface {
 
 // NewBSONSource creates a BSONSource with a reusable I/O buffer.
 func NewBSONSource(in io.ReadCloser) *BSONSource {
-	return &BSONSource{make([]byte, MaxBSONSize), in, nil, MaxBSONSize}
+	return &BSONSource{
+		reusableBuf: make([]byte, defaultBSONSourceBufSize),
+		Stream:      in,
+		MaxBSONSize: MaxBSONSize,
+	}
 }
 
 // NewBufferlessBSONSource creates a BSONSource without a reusable I/O buffer.
 func NewBufferlessBSONSource(in io.ReadCloser) *BSONSource {
-	return &BSONSource{nil, in, nil, MaxBSONSize}
+	return &BSONSource{
+		Stream:      in,
+		MaxBSONSize: MaxBSONSize,
+	}
 }
 
 // Close closes the BSONSource, rendering it unusable for I/O.
@@ -86,12 +106,148 @@ func (dbs *DecodedBSONSource) Next(result any) bool {
 // NewBufferlessBSONSource then each returned []byte will be individually
 // allocated.
 func (bs *BSONSource) LoadNext() []byte {
-	var into []byte
 	if bs.reusableBuf == nil {
-		into = make([]byte, 4)
-	} else {
-		into = bs.reusableBuf
+		return bs.loadNextBufferless()
 	}
+
+	avail := bs.readEnd - bs.readPos
+	if avail >= 4 {
+		bsonSize := binary.LittleEndian.Uint32(bs.reusableBuf[bs.readPos:])
+		if bsonSize < 5 {
+			bs.err = fmt.Errorf("invalid BSONSize: %v bytes is less than 5 bytes", bsonSize)
+			return nil
+		}
+		if bsonSize > bs.MaxBSONSize {
+			bs.err = fmt.Errorf(
+				"invalid BSONSize: %v bytes is larger than maximum of %d bytes",
+				bsonSize,
+				bs.MaxBSONSize,
+			)
+			return nil
+		}
+		if avail >= int(bsonSize) {
+			doc := bs.reusableBuf[bs.readPos : bs.readPos+int(bsonSize)]
+			bs.readPos += int(bsonSize)
+			bs.err = nil
+			return doc
+		}
+		return bs.loadNextSlow(int(bsonSize))
+	}
+
+	return bs.loadNextSlow(0)
+}
+
+func (bs *BSONSource) loadNextSlow(bsonSize int) []byte {
+	if bsonSize == 0 {
+		if err := bs.fill(4); err != nil {
+			if err == io.EOF {
+				if bs.readEnd-bs.readPos == 0 {
+					// we hit EOF right away, so we're at the end of the stream.
+					bs.err = nil
+				} else {
+					bs.err = io.ErrUnexpectedEOF
+				}
+				return nil
+			}
+			bs.err = err
+			return nil
+		}
+
+		size := binary.LittleEndian.Uint32(bs.reusableBuf[bs.readPos:])
+		if size < 5 {
+			bs.err = fmt.Errorf("invalid BSONSize: %v bytes is less than 5 bytes", size)
+			return nil
+		}
+		if size > bs.MaxBSONSize {
+			bs.err = fmt.Errorf(
+				"invalid BSONSize: %v bytes is larger than maximum of %d bytes",
+				size,
+				bs.MaxBSONSize,
+			)
+			return nil
+		}
+		bsonSize = int(size)
+	}
+
+	if bs.readEnd-bs.readPos < bsonSize {
+		if err := bs.fill(bsonSize); err != nil {
+			if err == io.EOF {
+				if bs.readEnd-bs.readPos == 4 {
+					bs.err = fmt.Errorf("invalid bson: %v", err)
+				} else {
+					bs.err = io.ErrUnexpectedEOF
+				}
+				return nil
+			}
+			bs.err = err
+			return nil
+		}
+	}
+
+	doc := bs.reusableBuf[bs.readPos : bs.readPos+bsonSize]
+	bs.readPos += bsonSize
+	bs.err = nil
+	return doc
+}
+
+func (bs *BSONSource) fill(minBytes int) error {
+	avail := bs.readEnd - bs.readPos
+	if avail == 0 {
+		bs.readPos = 0
+		bs.readEnd = 0
+	} else if minBytes > len(bs.reusableBuf) {
+		bigBuf := make([]byte, minBytes)
+		copy(bigBuf, bs.reusableBuf[bs.readPos:bs.readEnd])
+		bs.reusableBuf = bigBuf
+		bs.readEnd = avail
+		bs.readPos = 0
+	} else if bs.readPos > 0 {
+		copy(bs.reusableBuf, bs.reusableBuf[bs.readPos:bs.readEnd])
+		bs.readEnd = avail
+		bs.readPos = 0
+	}
+
+	emptyReads := 0
+	for bs.readEnd-bs.readPos < minBytes {
+		if bs.readEOF {
+			return io.EOF
+		}
+		if bs.readErr != nil {
+			err := bs.readErr
+			bs.readErr = nil
+			return err
+		}
+		n, err := bs.Stream.Read(bs.reusableBuf[bs.readEnd:])
+		bs.readEnd += n
+		if err != nil {
+			if err == io.EOF {
+				bs.readEOF = true
+			} else {
+				bs.readErr = err
+			}
+			if bs.readEnd-bs.readPos >= minBytes {
+				return nil
+			}
+			if err == io.EOF {
+				return io.EOF
+			}
+			bs.readErr = nil
+			return err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
+		}
+	}
+	return nil
+}
+
+func (bs *BSONSource) loadNextBufferless() []byte {
+	into := make([]byte, 4)
 	// read the bson object size (a 4 byte integer)
 	_, err := io.ReadAtLeast(bs.Stream, into[0:4], 4)
 	if err != nil {
@@ -128,9 +284,6 @@ func (bs *BSONSource) LoadNext() []byte {
 		bigInto := make([]byte, bsonSize)
 		copy(bigInto, into)
 		into = bigInto
-		if bs.reusableBuf != nil {
-			bs.reusableBuf = bigInto
-		}
 	}
 	into = into[:int(bsonSize)]
 	_, err = io.ReadAtLeast(bs.Stream, into[4:], int(bsonSize-4))

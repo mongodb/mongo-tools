@@ -12,11 +12,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/mongodb/mongo-tools/common/bsonutil"
 	"github.com/mongodb/mongo-tools/common/db"
@@ -34,7 +35,33 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 )
 
-const insertBufferFactor = 16
+const (
+	// batchByteLimit matches db.BufferedBulkInserter's wire message byte limit
+	// (MAX_MESSAGE_SIZE_BYTES - 1 MiB) so each docBatch flushes in a single BulkWrite.
+	batchByteLimit = db.MAX_MESSAGE_SIZE_BYTES - 1024*1024
+
+	// initialBatchSlabBytes is the starting slab capacity for a docBatch; slabs grow on demand
+	// and are reused across batches up to maxPooledBatchSlabBytes.
+	initialBatchSlabBytes = 64 * 1024
+
+	// maxPooledBatchSlabBytes caps retained slab capacity so outlier multi-MiB document
+	// batches are released to GC instead of pinning tens of MiB per worker.
+	maxPooledBatchSlabBytes = 4 * 1024 * 1024
+)
+
+type docBatch struct {
+	slab []byte
+	ends []int
+}
+
+func (b *docBatch) reset() {
+	if cap(b.slab) > maxPooledBatchSlabBytes {
+		b.slab = nil
+	} else {
+		b.slab = b.slab[:0]
+	}
+	b.ends = b.ends[:0]
+}
 
 // Result encapsulates the outcome of a particular restore attempt.
 type Result struct {
@@ -746,6 +773,13 @@ func isSimpleCollation(collation any) bool {
 	return false
 }
 
+type bulkInserter interface {
+	CanDoZeroTimestamp() bool
+	InsertRaw(ctx context.Context, rawBytes []byte) (*mongo.BulkWriteResult, error)
+	TryFlush(ctx context.Context) (*mongo.BulkWriteResult, error)
+	ResetBulk()
+}
+
 // RestoreCollectionToDB pipes the given BSON data into the database.
 // Returns the number of documents restored and any errors that occurred.
 func (restore *MongoRestore) RestoreCollectionToDB(
@@ -755,8 +789,6 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 	fileSize int64,
 	collectionType string,
 ) Result {
-
-	var termErr error
 	session, err := restore.SessionProvider.GetSession()
 	if err != nil {
 		return Result{Err: fmt.Errorf("error establishing connection: %v", err)}
@@ -764,7 +796,60 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 
 	collection := session.Database(dbName).Collection(colName)
 
-	documentCount := int64(0)
+	return restore.restoreCollection(
+		dbName,
+		colName,
+		bsonSource,
+		file,
+		fileSize,
+		func(docLimit int) bulkInserter {
+			bulk := db.NewUnorderedBufferedBulkInserter(
+				collection,
+				docLimit,
+				restore.serverVersion,
+			).
+				SetOrdered(restore.OutputOptions.MaintainInsertionOrder)
+			if collectionType != "timeseries" {
+				bulk.SetBypassDocumentValidation(restore.OutputOptions.BypassDocumentValidation)
+			}
+			return bulk
+		},
+		func(ctx context.Context, rawDoc bson.Raw) error {
+			return insertDocWithEmptyTimestamps(ctx, restore.serverVersion, collection, rawDoc)
+		},
+		func() error {
+			logicalColName, nameErr := db.GetLogicalTimeseriesCollName(
+				restore.serverVersion,
+				colName,
+			)
+			if nameErr != nil {
+				return nameErr
+			}
+			if collModErr := restore.EnableMixedSchemaInTimeseriesBucket(
+				dbName,
+				logicalColName,
+			); collModErr != nil {
+				return errors.Wrap(
+					collModErr,
+					"failed to enable mixed schema in a timeseries bucket",
+				)
+			}
+			return nil
+		},
+	)
+}
+
+func (restore *MongoRestore) restoreCollection(
+	dbName, colName string,
+	bsonSource *db.DecodedBSONSource,
+	file PosReader,
+	fileSize int64,
+	newBulk func(docLimit int) bulkInserter,
+	insertEmptyTs func(ctx context.Context, rawDoc bson.Raw) error,
+	enableMixedSchema func() error,
+) Result {
+	var termErr error
+
 	watchProgressor := progress.NewCounter(fileSize)
 	if restore.ProgressManager != nil {
 		name := fmt.Sprintf("%v.%v", dbName, colName)
@@ -773,12 +858,42 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 	}
 
 	maxInsertWorkers := restore.OutputOptions.NumInsertionWorkers
+	batchDocLimit := max(restore.OutputOptions.BulkBufferSize, 1)
+	batchChanCap := max(maxInsertWorkers, 2)
 
-	docChan := make(chan bson.Raw, insertBufferFactor)
+	batchChan := make(chan *docBatch, batchChanCap)
+	freeBatches := make(chan *docBatch, batchChanCap+maxInsertWorkers+1)
+	stopChan := make(chan struct{})
 	resultChan := make(chan Result, maxInsertWorkers)
 
-	// stream documents for this collection on docChan
+	initialSlabCap := min(batchDocLimit*256, initialBatchSlabBytes)
+	initialEndsCap := min(batchDocLimit, 1024)
+
+	// stream slab-backed document batches for this collection on batchChan
 	go func() {
+		defer close(batchChan)
+
+		getBatch := func() *docBatch {
+			select {
+			case b := <-freeBatches:
+				return b
+			default:
+				return &docBatch{
+					slab: make([]byte, 0, initialSlabCap),
+					ends: make([]int, 0, initialEndsCap),
+				}
+			}
+		}
+		sendBatch := func(b *docBatch) bool {
+			select {
+			case batchChan <- b:
+				return true
+			case <-stopChan:
+				return false
+			}
+		}
+
+		var batch *docBatch
 		for {
 			doc := bsonSource.LoadNext()
 			if doc == nil {
@@ -788,19 +903,45 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 			if restore.terminate.Load() {
 				log.Logvf(log.Always, "terminating read on %#q", dbName+"."+colName)
 				termErr = util.ErrTerminated
-				close(docChan)
-				return
+				break
 			}
 
-			rawBytes := make([]byte, len(doc))
-			copy(rawBytes, doc)
-			docChan <- bson.Raw(rawBytes)
-			documentCount++
+			if batch == nil {
+				batch = getBatch()
+			} else if len(batch.ends) > 0 && len(batch.slab)+len(doc) >= batchByteLimit {
+				if !sendBatch(batch) {
+					batch = nil
+					break
+				}
+				batch = getBatch()
+			}
+
+			batch.slab = append(batch.slab, doc...)
+			batch.ends = append(batch.ends, len(batch.slab))
+
+			if len(batch.ends) >= batchDocLimit {
+				if !sendBatch(batch) {
+					batch = nil
+					break
+				}
+				batch = nil
+			}
 		}
-		close(docChan)
+
+		if batch != nil && len(batch.ends) > 0 {
+			sendBatch(batch)
+		}
 	}()
 
 	log.Logvf(log.DebugLow, "using %v insertion workers", maxInsertWorkers)
+
+	// Pass batchDocLimit+1 so InsertRaw buffers the batch without auto-flushing;
+	// each batch is flushed explicitly via TryFlush so writeContext() is created
+	// once per flush and timeseries mixed-schema retries apply to every batch.
+	bulkDocLimit := batchDocLimit
+	if bulkDocLimit < math.MaxInt {
+		bulkDocLimit++
+	}
 
 	var warnedAboutEmptyTimestamp atomic.Bool
 
@@ -808,120 +949,131 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 		go func() {
 			var result Result
 
-			bulk := db.NewUnorderedBufferedBulkInserter(
-				collection,
-				restore.OutputOptions.BulkBufferSize,
-				restore.serverVersion,
-			).
-				SetOrdered(restore.OutputOptions.MaintainInsertionOrder)
-			if collectionType != "timeseries" {
-				bulk.SetBypassDocumentValidation(restore.OutputOptions.BypassDocumentValidation)
-			}
-			for rawDoc := range docChan {
-				if restore.objCheck {
-					result.Err = bson.Unmarshal(rawDoc, &bson.D{})
+			bulk := newBulk(bulkDocLimit)
+			canDoZeroTimestamp := bulk.CanDoZeroTimestamp()
+
+			for batch := range batchChan {
+				buffered := 0
+				start := 0
+				for _, end := range batch.ends {
+					rawDoc := bson.Raw(batch.slab[start:end])
+					start = end
+
+					if restore.objCheck {
+						if err := bson.Unmarshal(rawDoc, &bson.D{}); err != nil {
+							bulk.ResetBulk()
+							resultChan <- result.withErr(err)
+							return
+						}
+					}
+
+					if !canDoZeroTimestamp {
+						emptyTsFields, err := FindZeroTimestamps(rawDoc)
+						if err != nil {
+							bulk.ResetBulk()
+							resultChan <- result.withErr(errors.Wrapf(
+								err,
+								"failed to seek empty timestamps in document",
+							))
+							return
+						}
+						if len(emptyTsFields) > 0 {
+							if !warnedAboutEmptyTimestamp.Swap(true) {
+								log.Logvf(
+									lo.Ternary(
+										restore.OutputOptions.StopOnError,
+										log.Always,
+										log.DebugLow,
+									),
+									"Restoring document(s) with empty timestamp. mongorestore will ignore pre-existing documents without giving notice.",
+								)
+							}
+							ctx, cancel := restore.writeContext()
+							err := insertEmptyTs(ctx, rawDoc)
+							cancel()
+
+							if err != nil {
+								result.combineWith(Result{0, 1, err})
+							} else {
+								result.combineWith(Result{1, 0, nil})
+							}
+							result.Err = db.FilterError(
+								restore.OutputOptions.StopOnError,
+								result.Err,
+							)
+							if result.Err != nil {
+								bulk.ResetBulk()
+								resultChan <- result
+								return
+							}
+							continue
+						}
+					}
+
+					bwResult, bwErr := bulk.InsertRaw(context.Background(), rawDoc)
+					if bwResult != nil || bwErr != nil {
+						result.combineWith(NewResultFromBulkResult(bwResult, bwErr))
+						result.Err = db.FilterError(
+							restore.OutputOptions.StopOnError,
+							result.Err,
+						)
+						if result.Err != nil {
+							bulk.ResetBulk()
+							resultChan <- result
+							return
+						}
+						buffered = 0
+					} else {
+						buffered++
+					}
+				}
+
+				if buffered > 0 {
+					ctx, cancel := restore.writeContext()
+					bwResult, bwErr := bulk.TryFlush(ctx)
+					cancel()
+
+					if db.TimeseriesBucketNeedsMixedSchema(bwErr) {
+						if err := enableMixedSchema(); err != nil {
+							bulk.ResetBulk()
+							resultChan <- result.withErr(err)
+							return
+						}
+						ctx, cancel = restore.writeContext()
+						bwResult, bwErr = bulk.TryFlush(ctx)
+						cancel()
+					}
+					bulk.ResetBulk()
+					result.combineWith(NewResultFromBulkResult(bwResult, bwErr))
+					result.Err = db.FilterError(restore.OutputOptions.StopOnError, result.Err)
 					if result.Err != nil {
 						resultChan <- result
 						return
 					}
 				}
 
-				needsSpecialZeroTimestampHandling := false
-				if !bulk.CanDoZeroTimestamp() {
-					emptyTsFields, err := FindZeroTimestamps(rawDoc)
-					if err != nil {
-						result.Err = errors.Wrapf(
-							err,
-							"failed to seek empty timestamps in document",
-						)
-					}
-
-					needsSpecialZeroTimestampHandling = len(emptyTsFields) > 0
-				}
-
-				if result.Err == nil {
-					var newResult Result
-					if needsSpecialZeroTimestampHandling {
-						if !warnedAboutEmptyTimestamp.Swap(true) {
-							log.Logvf(
-								lo.Ternary(
-									restore.OutputOptions.StopOnError,
-									log.Always,
-									log.DebugLow,
-								),
-								"Restoring document(s) with empty timestamp. mongorestore will ignore pre-existing documents without giving notice.",
-							)
-						}
-
-						ctx, cancel := restore.writeContext()
-						err := insertDocWithEmptyTimestamps(
-							ctx,
-							restore.serverVersion,
-							collection,
-							rawDoc,
-						)
-						cancel()
-
-						if err != nil {
-							newResult = Result{0, 1, err}
-						} else {
-							newResult = Result{1, 0, nil}
-						}
-					} else {
-						ctx, cancel := restore.writeContext()
-						newResult = NewResultFromBulkResult(bulk.InsertRaw(ctx, rawDoc))
-						cancel()
-					}
-
-					result.combineWith(newResult)
-					result.Err = db.FilterError(restore.OutputOptions.StopOnError, result.Err)
-				}
-
-				if result.Err != nil {
-					resultChan <- result
-					return
-				}
 				watchProgressor.Set(file.Pos())
-			}
-			// flush the remaining docs
-			ctx, cancel := restore.writeContext()
-			bwResult, bwErr := bulk.TryFlush(ctx)
-			cancel()
-			defer bulk.ResetBulk()
 
-			if db.TimeseriesBucketNeedsMixedSchema(bwErr) {
-				// Modify the timeseries collection and retry flushing the bulk writer.
-				logicalColName, nameErr := db.GetLogicalTimeseriesCollName(
-					restore.serverVersion,
-					colName,
-				)
-				if nameErr != nil {
-					resultChan <- result.withErr(nameErr)
-					return
+				batch.reset()
+				select {
+				case freeBatches <- batch:
+				default:
 				}
-
-				if collModErr := restore.EnableMixedSchemaInTimeseriesBucket(
-					dbName,
-					logicalColName,
-				); collModErr != nil {
-					resultChan <- result.withErr(errors.Wrap(collModErr, "failed to enable mixed schema in a timeseries bucket"))
-					return
-				}
-				ctx, cancel := restore.writeContext()
-				bwResult, bwErr = bulk.TryFlush(ctx)
-				cancel()
 			}
-			result.combineWith(NewResultFromBulkResult(bwResult, bwErr))
-			resultChan <- result.withErr(db.FilterError(restore.OutputOptions.StopOnError, result.Err))
-			return
+
+			resultChan <- result
 		}()
-
-		// sleep to prevent all threads from inserting at the same time at start
-		time.Sleep(10 * time.Millisecond)
 	}
 
 	var totalResult Result
 	var finalErr error
+	var stopOnce sync.Once
+	stopReader := func() {
+		stopOnce.Do(func() {
+			close(stopChan)
+		})
+	}
+	defer stopReader()
 
 	// wait until all insert jobs finish
 	for range maxInsertWorkers {
@@ -929,12 +1081,13 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 		if finalErr == nil && totalResult.Err != nil {
 			finalErr = totalResult.Err
 			restore.terminate.Store(true)
+			stopReader()
 		}
 	}
 
 	if finalErr != nil {
 		totalResult.Err = finalErr
-	} else if err = bsonSource.Err(); err != nil {
+	} else if err := bsonSource.Err(); err != nil {
 		totalResult.Err = fmt.Errorf("reading bson input: %v", err)
 	} else if termErr != nil {
 		totalResult.Err = termErr
