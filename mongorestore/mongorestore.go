@@ -102,6 +102,14 @@ type MongoRestore struct {
 	// Server versions for version-specific behavior
 	dumpServerVersion db.Version
 	serverVersion     db.Version
+
+	// numDataCollections is the number of regular collections with BSON data,
+	// recorded before manager.Finalize() clears the intents map.
+	numDataCollections int
+
+	// workerBudget dynamically redistributes insertion worker permits across
+	// active collections during RestoreIntents().
+	workerBudget *workerBudget
 }
 
 // New initializes an instance of MongoRestore according to the provided options.
@@ -224,6 +232,11 @@ func (restore *MongoRestore) ParseAndValidateOptions() error {
 		}
 	}
 
+	if restore.OutputOptions.NumInsertionWorkers <= 0 {
+		return fmt.Errorf(
+			"cannot specify a non-positive number of insertion workers per collection")
+	}
+
 	// check if we are using a replica set and fall back to w=1 if we aren't (for <= 2.4)
 	nodeType, err := restore.SessionProvider.GetNodeType()
 	if err != nil {
@@ -301,11 +314,6 @@ func (restore *MongoRestore) ParseAndValidateOptions() error {
 	restore.renamer, err = ns.NewRenamer(restore.NSOptions.NSFrom, restore.NSOptions.NSTo)
 	if err != nil {
 		return fmt.Errorf("invalid renames: %v", err)
-	}
-
-	if restore.OutputOptions.NumInsertionWorkers < 0 {
-		return fmt.Errorf(
-			"cannot specify a negative number of insertion workers per collection")
 	}
 
 	if restore.OutputOptions.MaintainInsertionOrder {
@@ -659,6 +667,15 @@ func (restore *MongoRestore) Restore() Result {
 	if err != nil {
 		return Result{Err: fmt.Errorf("restore error: %v", err)}
 	}
+
+	// Count regular collections with BSON data before Finalize() clears the intents map.
+	numDataCollections := 0
+	for _, intent := range restore.manager.NormalIntents() {
+		if intent.BSONFile != nil {
+			numDataCollections++
+		}
+	}
+	restore.numDataCollections = numDataCollections
 
 	// Restore the regular collections
 	if restore.InputOptions.Archive != "" {
