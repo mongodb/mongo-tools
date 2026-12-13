@@ -102,6 +102,14 @@ type MongoRestore struct {
 	// Server versions for version-specific behavior
 	dumpServerVersion db.Version
 	serverVersion     db.Version
+
+	// numDataCollections is the number of regular collections with BSON data,
+	// recorded before manager.Finalize() clears the intents map.
+	numDataCollections int
+
+	// workerBudget dynamically redistributes insertion worker permits across
+	// active collections during RestoreIntents().
+	workerBudget *workerBudget
 }
 
 // New initializes an instance of MongoRestore according to the provided options.
@@ -659,6 +667,15 @@ func (restore *MongoRestore) Restore() Result {
 	if err != nil {
 		return Result{Err: fmt.Errorf("restore error: %v", err)}
 	}
+
+	// Count regular collections with BSON data before Finalize() clears the intents map.
+	numDataCollections := 0
+	for _, intent := range restore.manager.NormalIntents() {
+		if intent.BSONFile != nil {
+			numDataCollections++
+		}
+	}
+	restore.numDataCollections = numDataCollections
 
 	// Restore the regular collections
 	if restore.InputOptions.Archive != "" {

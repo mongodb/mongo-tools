@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -301,6 +302,12 @@ func (restore *MongoRestore) RestoreIntents() Result {
 	)
 
 	if restore.OutputOptions.NumParallelCollections > 0 {
+		restore.workerBudget = newWorkerBudgetForRestore(
+			restore.OutputOptions.NumParallelCollections,
+			restore.OutputOptions.NumInsertionWorkers,
+			restore.numDataCollections,
+			restore.OutputOptions.MaintainInsertionOrder,
+		)
 		resultChan := make(chan Result)
 
 		// start a goroutine for each job thread
@@ -774,39 +781,67 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 
 	maxInsertWorkers := restore.OutputOptions.NumInsertionWorkers
 
+	var collBudget *collectionBudget
+	var growCh <-chan struct{}
+	var yieldCh <-chan struct{}
+	resultBufSize := max(maxInsertWorkers, 1)
+	if restore.workerBudget != nil && !restore.OutputOptions.MaintainInsertionOrder {
+		collBudget = restore.workerBudget.openCollection()
+		defer collBudget.close()
+		growCh = collBudget.growCh
+		yieldCh = collBudget.yieldCh
+		resultBufSize = max(resultBufSize, restore.workerBudget.total)
+	}
+
 	docChan := make(chan bson.Raw, insertBufferFactor)
-	resultChan := make(chan Result, maxInsertWorkers)
+	resultChan := make(chan Result, resultBufSize)
+	stopReader := make(chan struct{})
+	readerDone := make(chan struct{})
+	var stopReaderOnce sync.Once
+	closeStopReader := func() {
+		stopReaderOnce.Do(func() {
+			close(stopReader)
+		})
+	}
 
 	// stream documents for this collection on docChan
 	go func() {
+		defer close(readerDone)
+		defer close(docChan)
 		for {
 			doc := bsonSource.LoadNext()
 			if doc == nil {
-				break
+				return
 			}
 
 			if restore.terminate.Load() {
 				log.Logvf(log.Always, "terminating read on %#q", dbName+"."+colName)
 				termErr = util.ErrTerminated
-				close(docChan)
 				return
 			}
 
 			rawBytes := make([]byte, len(doc))
 			copy(rawBytes, doc)
-			docChan <- bson.Raw(rawBytes)
-			documentCount++
+			select {
+			case docChan <- bson.Raw(rawBytes):
+				documentCount++
+			case <-stopReader:
+				return
+			}
 		}
-		close(docChan)
 	}()
-
-	log.Logvf(log.DebugLow, "using %v insertion workers", maxInsertWorkers)
 
 	var warnedAboutEmptyTimestamp atomic.Bool
 
-	for range maxInsertWorkers {
+	spawnWorker := func() {
 		go func() {
 			var result Result
+			var yielded bool
+			defer func() {
+				if collBudget != nil {
+					collBudget.releasePermit(yielded)
+				}
+			}()
 
 			bulk := db.NewUnorderedBufferedBulkInserter(
 				collection,
@@ -817,7 +852,41 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 			if collectionType != "timeseries" {
 				bulk.SetBypassDocumentValidation(restore.OutputOptions.BypassDocumentValidation)
 			}
-			for rawDoc := range docChan {
+			bufferedDocs := 0
+		docLoop:
+			for {
+				var rawDoc bson.Raw
+				var ok bool
+				if yieldCh != nil {
+					if bufferedDocs == 0 {
+						select {
+						case <-yieldCh:
+							if collBudget.tryYield() {
+								yielded = true
+								break docLoop
+							}
+						default:
+						}
+					}
+					select {
+					case rawDoc, ok = <-docChan:
+						if !ok {
+							break docLoop
+						}
+					case <-yieldCh:
+						if collBudget.tryYield() {
+							yielded = true
+							break docLoop
+						}
+						continue
+					}
+				} else {
+					rawDoc, ok = <-docChan
+					if !ok {
+						break docLoop
+					}
+				}
+
 				if restore.objCheck {
 					result.Err = bson.Unmarshal(rawDoc, &bson.D{})
 					if result.Err != nil {
@@ -869,8 +938,14 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 						}
 					} else {
 						ctx, cancel := restore.writeContext()
-						newResult = NewResultFromBulkResult(bulk.InsertRaw(ctx, rawDoc))
+						bwRes, bwErr := bulk.InsertRaw(ctx, rawDoc)
 						cancel()
+						if bwRes != nil {
+							bufferedDocs = 0
+						} else {
+							bufferedDocs++
+						}
+						newResult = NewResultFromBulkResult(bwRes, bwErr)
 					}
 
 					result.combineWith(newResult)
@@ -913,9 +988,24 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 			}
 			result.combineWith(NewResultFromBulkResult(bwResult, bwErr))
 			resultChan <- result.withErr(db.FilterError(restore.OutputOptions.StopOnError, result.Err))
-			return
 		}()
+	}
 
+	initialWorkers := maxInsertWorkers
+	if collBudget != nil {
+		initialWorkers = collBudget.acquireInitial()
+		log.Logvf(
+			log.DebugLow,
+			"using %v initial insertion workers (shared budget %v)",
+			initialWorkers,
+			restore.workerBudget.total,
+		)
+	} else {
+		log.Logvf(log.DebugLow, "using %v insertion workers", initialWorkers)
+	}
+
+	for range initialWorkers {
+		spawnWorker()
 		// sleep to prevent all threads from inserting at the same time at start
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -923,21 +1013,57 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 	var totalResult Result
 	var finalErr error
 
-	// wait until all insert jobs finish
-	for range maxInsertWorkers {
-		totalResult.combineWith(<-resultChan)
-		if finalErr == nil && totalResult.Err != nil {
-			finalErr = totalResult.Err
-			restore.terminate.Store(true)
+	// wait until all insert jobs finish, scaling up if other collections free permits
+	activeWorkers := initialWorkers
+	for activeWorkers > 0 {
+		select {
+		case res := <-resultChan:
+			activeWorkers--
+			totalResult.combineWith(res)
+			if finalErr == nil && res.Err != nil {
+				finalErr = res.Err
+				restore.terminate.Store(true)
+				closeStopReader()
+				if collBudget != nil {
+					collBudget.stopGrowing()
+					growCh = nil
+				}
+			}
+		case <-growCh:
+			if n := collBudget.acquireMore(); n > 0 {
+				log.Logvf(
+					log.DebugLow,
+					"scaling insertion workers for %#q.%#q by +%v (active: %v)",
+					dbName,
+					colName,
+					n,
+					activeWorkers+n,
+				)
+				for range n {
+					spawnWorker()
+					activeWorkers++
+				}
+			}
+		case <-readerDone:
+			readerDone = nil
+			if collBudget != nil {
+				collBudget.stopGrowing()
+				growCh = nil
+			}
 		}
 	}
 
 	if finalErr != nil {
 		totalResult.Err = finalErr
-	} else if err = bsonSource.Err(); err != nil {
-		totalResult.Err = fmt.Errorf("reading bson input: %v", err)
-	} else if termErr != nil {
-		totalResult.Err = termErr
+	} else {
+		if readerDone != nil {
+			<-readerDone
+		}
+		if err = bsonSource.Err(); err != nil {
+			totalResult.Err = fmt.Errorf("reading bson input: %v", err)
+		} else if termErr != nil {
+			totalResult.Err = termErr
+		}
 	}
 	return totalResult
 }
