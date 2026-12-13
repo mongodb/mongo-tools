@@ -45,6 +45,7 @@ type Demultiplexer struct {
 	outs             map[string]DemuxOut
 	lengths          map[string]int64
 	currentNamespace string
+	batch            []byte
 
 	// NamespaceChan is used to send a namespace to a consumer of namespaces.
 	NamespaceChan chan string
@@ -138,6 +139,10 @@ func newWrappedError(msg string, err error) error {
 // HeaderBSON is part of the ParserConsumer interface and receives headers from parser.
 // Its main role is to implement opens and EOFs of the embedded stream.
 func (demux *Demultiplexer) HeaderBSON(buf []byte) error {
+	// Finish the previous block before switching namespaces or verifying its CRC.
+	if err := demux.flushBatch(); err != nil {
+		return err
+	}
 	colHeader := NamespaceHeader{}
 	err := bson.Unmarshal(buf, &colHeader)
 	if err != nil {
@@ -220,6 +225,9 @@ func (demux *Demultiplexer) HeaderBSON(buf []byte) error {
 // End is part of the ParserConsumer interface and receives the end of archive notification.
 func (demux *Demultiplexer) End() error {
 	log.Logvf(log.DebugHigh, "demux End")
+	if flushErr := demux.flushBatch(); flushErr != nil {
+		log.Logvf(log.DebugLow, "error flushing pending archive batch on End: %v", flushErr)
+	}
 	var err error
 	if len(demux.outs) != 0 {
 		openNss := []string{}
@@ -271,7 +279,37 @@ func (demux *Demultiplexer) BodyBSON(buf []byte) error {
 	if !ok {
 		return newError("no demux consumer currently consuming namespace " + demux.currentNamespace)
 	}
+	if _, regular := out.(*RegularCollectionReceiver); regular {
+		// Amortize the synchronous receiver handshake without splitting BSON documents.
+		const batchSize = 64 * 1024
+		if len(demux.batch)+len(buf) > batchSize {
+			if err := demux.flushBatch(); err != nil {
+				return err
+			}
+		}
+		if len(buf) < batchSize {
+			if demux.batch == nil {
+				demux.batch = make([]byte, 0, batchSize)
+			}
+			demux.batch = append(demux.batch, buf...)
+			return nil
+		}
+	}
 	_, err := out.Write(buf)
+	return err
+}
+
+func (demux *Demultiplexer) flushBatch() error {
+	if len(demux.batch) == 0 {
+		return nil
+	}
+	out, ok := demux.outs[demux.currentNamespace]
+	if !ok {
+		demux.batch = demux.batch[:0]
+		return nil
+	}
+	_, err := out.Write(demux.batch)
+	demux.batch = demux.batch[:0]
 	return err
 }
 
@@ -311,7 +349,7 @@ func (receiver *RegularCollectionReceiver) Sum64() (uint64, bool) {
 	return receiver.hash.Sum64(), true
 }
 
-// Read() runs in the restoring goroutine.
+// Read runs in the restoring goroutine. A read may span multiple BSON documents.
 func (receiver *RegularCollectionReceiver) Read(r []byte) (int, error) {
 	if receiver.partialReadBuf != nil && len(receiver.partialReadBuf) > 0 {
 		wLen := len(receiver.partialReadBuf)
@@ -336,6 +374,10 @@ func (receiver *RegularCollectionReceiver) Read(r []byte) (int, error) {
 	if wLen > rLen {
 		// if the incoming write size is larger then the incoming read buffer then we need to accept
 		// the write in a larger buffer, fill the read buffer, then cache the remainder
+		// A batch may exceed the caller's buffer even when each document fits.
+		if cap(receiver.partialReadArray) < wLen {
+			receiver.partialReadArray = make([]byte, wLen)
+		}
 		receiver.partialReadBuf = receiver.partialReadArray[:wLen]
 		receiver.readBufChan <- receiver.partialReadBuf
 		writtenLength := <-receiver.readLenChan
