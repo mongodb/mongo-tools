@@ -225,6 +225,9 @@ func (demux *Demultiplexer) HeaderBSON(buf []byte) error {
 // End is part of the ParserConsumer interface and receives the end of archive notification.
 func (demux *Demultiplexer) End() error {
 	log.Logvf(log.DebugHigh, "demux End")
+	if flushErr := demux.flushBatch(); flushErr != nil {
+		log.Logvf(log.DebugLow, "error flushing pending archive batch on End: %v", flushErr)
+	}
 	var err error
 	if len(demux.outs) != 0 {
 		openNss := []string{}
@@ -300,7 +303,12 @@ func (demux *Demultiplexer) flushBatch() error {
 	if len(demux.batch) == 0 {
 		return nil
 	}
-	_, err := demux.outs[demux.currentNamespace].Write(demux.batch)
+	out, ok := demux.outs[demux.currentNamespace]
+	if !ok {
+		demux.batch = demux.batch[:0]
+		return nil
+	}
+	_, err := out.Write(demux.batch)
 	demux.batch = demux.batch[:0]
 	return err
 }
