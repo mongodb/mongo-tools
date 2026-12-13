@@ -232,6 +232,11 @@ func (restore *MongoRestore) ParseAndValidateOptions() error {
 		}
 	}
 
+	if restore.OutputOptions.NumInsertionWorkers <= 0 {
+		return fmt.Errorf(
+			"cannot specify a non-positive number of insertion workers per collection")
+	}
+
 	// check if we are using a replica set and fall back to w=1 if we aren't (for <= 2.4)
 	nodeType, err := restore.SessionProvider.GetNodeType()
 	if err != nil {
@@ -309,11 +314,6 @@ func (restore *MongoRestore) ParseAndValidateOptions() error {
 	restore.renamer, err = ns.NewRenamer(restore.NSOptions.NSFrom, restore.NSOptions.NSTo)
 	if err != nil {
 		return fmt.Errorf("invalid renames: %v", err)
-	}
-
-	if restore.OutputOptions.NumInsertionWorkers < 0 {
-		return fmt.Errorf(
-			"cannot specify a negative number of insertion workers per collection")
 	}
 
 	if restore.OutputOptions.MaintainInsertionOrder {

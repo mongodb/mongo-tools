@@ -45,16 +45,11 @@ func newWorkerBudgetForRestore(
 	numDataCollections int,
 	maintainInsertionOrder bool,
 ) *workerBudget {
-	if maintainInsertionOrder || numInsertionWorkers <= 0 || numParallelCollections <= 1 {
+	if maintainInsertionOrder || numInsertionWorkers <= 0 || numParallelCollections <= 1 ||
+		numDataCollections <= 1 {
 		return nil
 	}
-	effectiveParallel := numParallelCollections
-	if numDataCollections > 0 && numDataCollections < effectiveParallel {
-		effectiveParallel = numDataCollections
-	}
-	if effectiveParallel <= 1 {
-		return nil
-	}
+	effectiveParallel := min(numParallelCollections, numDataCollections)
 	return newWorkerBudget(effectiveParallel * numInsertionWorkers)
 }
 

@@ -9,13 +9,17 @@
 package mongorestore
 
 import (
+	"bytes"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mongodb/mongo-tools/common/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestNewWorkerBudgetForRestore(t *testing.T) {
@@ -33,6 +37,22 @@ func TestNewWorkerBudgetForRestore(t *testing.T) {
 			numInsertionWorkers:    8,
 			numDataCollections:     10,
 			maintainInsertionOrder: true,
+			wantTotal:              0,
+		},
+		{
+			name:                   "zero data collections (users/roles-only dump) disables redistribution",
+			numParallelCollections: 4,
+			numInsertionWorkers:    8,
+			numDataCollections:     0,
+			maintainInsertionOrder: false,
+			wantTotal:              0,
+		},
+		{
+			name:                   "negative data collections disables redistribution",
+			numParallelCollections: 4,
+			numInsertionWorkers:    8,
+			numDataCollections:     -1,
+			maintainInsertionOrder: false,
 			wantTotal:              0,
 		},
 		{
@@ -361,4 +381,69 @@ func TestWorkerBudgetConcurrentStressAndCap(t *testing.T) {
 	}
 	assert.Equal(t, 0, budget.inUse, "all permits must be returned after completion")
 	assert.Empty(t, budget.collections, "all collections must be unregistered")
+}
+
+func TestRejectNonPositiveInsertionWorkers(t *testing.T) {
+	t.Run("ParseAndValidateOptions rejects zero and negative worker counts", func(t *testing.T) {
+		for _, val := range []string{"0", "-1"} {
+			opts, err := ParseOptions(
+				[]string{NumInsertionWorkersOption, val, t.TempDir()},
+				"",
+				"",
+			)
+			require.NoError(t, err)
+			restore := &MongoRestore{
+				ToolOptions:   opts.ToolOptions,
+				InputOptions:  opts.InputOptions,
+				OutputOptions: opts.OutputOptions,
+				NSOptions:     opts.NSOptions,
+			}
+			require.ErrorContains(
+				t,
+				restore.ParseAndValidateOptions(),
+				"non-positive number of insertion workers",
+				"expected ParseAndValidateOptions to reject %s=%s",
+				NumInsertionWorkersOption,
+				val,
+			)
+		}
+	})
+
+	t.Run(
+		"RestoreCollectionToDB rejects non-positive worker count without hanging",
+		func(t *testing.T) {
+			// Build > insertBufferFactor (16) docs so an unguarded reader would block on docChan.
+			var rawStream bytes.Buffer
+			doc, err := bson.Marshal(bson.D{{"_id", 1}})
+			require.NoError(t, err)
+			for range insertBufferFactor + 4 {
+				rawStream.Write(doc)
+			}
+
+			for _, workers := range []int{0, -1} {
+				restore := &MongoRestore{
+					OutputOptions: &OutputOptions{
+						NumInsertionWorkers: workers,
+					},
+				}
+				bsonSource := db.NewDecodedBSONSource(
+					db.NewBSONSource(io.NopCloser(bytes.NewReader(rawStream.Bytes()))),
+				)
+				res := restore.RestoreCollectionToDB(
+					"test",
+					"coll",
+					bsonSource,
+					nil,
+					int64(rawStream.Len()),
+					"",
+				)
+				require.ErrorContains(
+					t,
+					res.Err,
+					"non-positive number of insertion workers",
+					"expected RestoreCollectionToDB to reject NumInsertionWorkers=%d",
+					workers,
+				)
+			}
+		})
 }

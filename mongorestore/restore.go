@@ -308,6 +308,9 @@ func (restore *MongoRestore) RestoreIntents() Result {
 			restore.numDataCollections,
 			restore.OutputOptions.MaintainInsertionOrder,
 		)
+		defer func() {
+			restore.workerBudget = nil
+		}()
 		resultChan := make(chan Result)
 
 		// start a goroutine for each job thread
@@ -762,6 +765,14 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 	fileSize int64,
 	collectionType string,
 ) Result {
+	maxInsertWorkers := restore.OutputOptions.NumInsertionWorkers
+	if maxInsertWorkers <= 0 {
+		return Result{
+			Err: fmt.Errorf(
+				"cannot specify a non-positive number of insertion workers per collection",
+			),
+		}
+	}
 
 	var termErr error
 	session, err := restore.SessionProvider.GetSession()
@@ -779,12 +790,10 @@ func (restore *MongoRestore) RestoreCollectionToDB(
 		defer restore.ProgressManager.Detach(name)
 	}
 
-	maxInsertWorkers := restore.OutputOptions.NumInsertionWorkers
-
 	var collBudget *collectionBudget
 	var growCh <-chan struct{}
 	var yieldCh <-chan struct{}
-	resultBufSize := max(maxInsertWorkers, 1)
+	resultBufSize := maxInsertWorkers
 	if restore.workerBudget != nil && !restore.OutputOptions.MaintainInsertionOrder {
 		collBudget = restore.workerBudget.openCollection()
 		defer collBudget.close()
