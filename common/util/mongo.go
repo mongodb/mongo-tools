@@ -8,6 +8,7 @@ package util
 
 import (
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -75,10 +76,15 @@ func BuildURI(host, port string) string {
 
 	// if a port is provided, append it to any host without a port; if any
 	// host part is empty string, make it localhost
-	if port != "" {
-		for i := range seedlist {
-			if !strings.Contains(seedlist[i], ":") {
-				seedlist[i] = seedlist[i] + ":" + port
+	for i := range seedlist {
+		if _, _, err := net.SplitHostPort(seedlist[i]); err != nil {
+			// No port present. Bracket bare IPv6 hosts so the URI stays valid,
+			// and append the port when one was given.
+			if strings.Contains(seedlist[i], ":") && !strings.HasPrefix(seedlist[i], "[") {
+				seedlist[i] = "[" + seedlist[i] + "]"
+			}
+			if port != "" {
+				seedlist[i] = net.JoinHostPort(strings.Trim(seedlist[i], "[]"), port)
 			}
 		}
 	}
